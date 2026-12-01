@@ -36,6 +36,21 @@ from librewxr.sources.satellite.gmgsi.source import (
 pytestmark = pytest.mark.sources
 
 
+def test_s3_client_uses_noaa_region(tmp_path, monkeypatch):
+    monkeypatch.setenv("AWS_REGION", "rbx")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "rbx")
+    filesystem = MagicMock()
+    monkeypatch.setattr("librewxr.sources.satellite.gmgsi.source.fsspec.filesystem", filesystem)
+    source = GMGSILWSource(cache_dir=tmp_path)
+
+    assert source._get_fs() is filesystem.return_value
+    assert source._get_fs() is filesystem.return_value
+    filesystem.assert_called_once_with(
+        "s3", anon=True, client_kwargs={"region_name": "us-east-1"},
+        config_kwargs={"connect_timeout": 30, "read_timeout": 60, "retries": {"max_attempts": 3}},
+    )
+
+
 # ── Filename parsing ──
 
 

@@ -94,6 +94,8 @@ LON_VEC = np.linspace(LON_MIN, LON_MAX, GRID_WIDTH, dtype=np.float32)
 
 # S3 bucket — anonymous, NOAA Open Data Dissemination Program.
 S3_BUCKET = "noaa-gmgsi-pds"
+# Keep unrelated AWS region settings from redirecting NOAA requests.
+S3_REGION = "us-east-1"
 
 # Filename prefix shared by every GMGSI product (LW, VIS, WV, SW).
 # The product path under the bucket changes per channel; the leading
@@ -186,6 +188,7 @@ class GMGSISource:
             self._fs = fsspec.filesystem(
                 "s3",
                 anon=True,
+                client_kwargs={"region_name": S3_REGION},
                 config_kwargs={
                     "connect_timeout": 30,
                     "read_timeout": 60,
