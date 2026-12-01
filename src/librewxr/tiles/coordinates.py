@@ -904,18 +904,23 @@ def _overlapping_regions_cached(
     return result
 
 
+def tile_pixel_latlon_axes(
+    z: int, x: int, y: int, tile_size: int, pad: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Latitude by row and longitude by column at Web Mercator pixel centres."""
+    n = 2**z
+    centres = np.arange(-pad, tile_size + pad, dtype=np.float32) + 0.5
+    offsets = centres / tile_size
+    lon = (x + offsets) / n * 360.0 - 180.0
+    lat_rad = np.arctan(np.sinh(np.float32(math.pi) * (1 - 2 * (y + offsets) / n)))
+    return np.degrees(lat_rad), lon
+
+
 def _compute_tile_pixel_latlons(
     z: int, x: int, y: int, tile_size: int = 256
 ) -> tuple[np.ndarray, np.ndarray]:
     """Uncached compute body of ``tile_pixel_latlons``."""
-    n = 2**z
-    cx = np.arange(tile_size, dtype=np.float32) + 0.5
-    cy = np.arange(tile_size, dtype=np.float32) + 0.5
-
-    lon = (x + cx / tile_size) / n * 360.0 - 180.0
-    lat_rad = np.arctan(np.sinh(np.float32(math.pi) * (1 - 2 * (y + cy / tile_size) / n)))
-    lat = np.degrees(lat_rad)
-
+    lat, lon = tile_pixel_latlon_axes(z, x, y, tile_size)
     lon_grid, lat_grid = np.meshgrid(lon, lat)
     lon_grid.flags.writeable = False
     lat_grid.flags.writeable = False
@@ -963,14 +968,7 @@ def _compute_tile_pixel_latlons_padded(
     z: int, x: int, y: int, tile_size: int = 256, pad: int = 8
 ) -> tuple[np.ndarray, np.ndarray]:
     """Uncached compute body of ``tile_pixel_latlons_padded``."""
-    n = 2**z
-    cx = np.arange(-pad, tile_size + pad, dtype=np.float32) + 0.5
-    cy = np.arange(-pad, tile_size + pad, dtype=np.float32) + 0.5
-
-    lon = (x + cx / tile_size) / n * 360.0 - 180.0
-    lat_rad = np.arctan(np.sinh(np.float32(math.pi) * (1 - 2 * (y + cy / tile_size) / n)))
-    lat = np.degrees(lat_rad)
-
+    lat, lon = tile_pixel_latlon_axes(z, x, y, tile_size, pad)
     lon_grid, lat_grid = np.meshgrid(lon, lat)
     lon_grid.flags.writeable = False
     lat_grid.flags.writeable = False

@@ -209,7 +209,7 @@ def sample_coverage(
 ) -> np.ndarray:
     """Return a boolean array: True where the point is within radar range.
 
-    ``lat_grid`` and ``lon_grid`` have matching shape.  If no station
+    ``lat_grid`` and ``lon_grid`` have broadcast-compatible shapes. If no station
     mask exists for the region — the convention used by gauge-corrected
     QPE composites whose product extent is defined upstream (JMA HRPN,
     MRMS-style fusions) rather than by individual Doppler ranges — the
@@ -221,7 +221,7 @@ def sample_coverage(
     if entry is None:
         region = REGIONS.get(region_name)
         if region is None:
-            return np.ones(lat_grid.shape, dtype=bool)
+            return np.ones(np.broadcast_shapes(lat_grid.shape, lon_grid.shape), dtype=bool)
         return (
             (lon_grid >= region.west)
             & (lon_grid <= region.east)

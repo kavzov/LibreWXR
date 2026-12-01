@@ -73,6 +73,7 @@ from librewxr.tiles.coordinates import (
     window_origin,
 )
 from librewxr.tiles.renderer import (
+    RADAR_BLUR_REVISION,
     _encode_image,
     _transparent_tile,
     compute_coverage_rgba,
@@ -672,13 +673,15 @@ async def ai_catalog() -> Response:
 # Present-tile cache key length: (timestamp, z, x, y, tile_size, smooth,
 # snow, color, ext, webp_quality, display_min_dbz) -- see ``radar_tile``.
 _PRESENT_KEY_LEN = 11
+_LEGACY_BLUR_GEOMETRY = "legacy-blur"
 
 
 def _tile_cache_kind(key: tuple) -> str | None:
     """Classify a tile-cache key for the /health breakdown.
 
     Shapes: satellite keys start with ``"sat"``; window present keys carry
-    ``"win"`` as their second element; geometry keys are 7 elements;
+    ``"win"`` as their second element; geometry keys are 7 elements, with
+    an optional trailing legacy-blur marker for windows and motion;
     present keys are ``_PRESENT_KEY_LEN``; overlay keys extend a present
     key with style/version fields (arrows, cells, lightning).  Anything
     else (e.g. ``"cov"`` coverage entries) is left unclassified.
@@ -691,7 +694,7 @@ def _tile_cache_kind(key: tuple) -> str | None:
         return None
     if len(key) > 1 and key[1] == "win":
         return "window"
-    if len(key) == 7:
+    if len(key) == 7 or (len(key) == 8 and key[-1] == _LEGACY_BLUR_GEOMETRY):
         return "geometry"
     if len(key) == _PRESENT_KEY_LEN:
         return "present"
@@ -1284,7 +1287,7 @@ async def weather_maps() -> WeatherMapsResponse:
         RadarTimestamp(
             time=ts,
             path=f"/v2/radar/{ts}",
-            version=f"r{ts}.{frame_versions.get(ts, 0)}",
+            version=f"r{ts}.{frame_versions.get(ts, 0)}.{RADAR_BLUR_REVISION}",
         )
         for ts in sorted(timestamps)
     ]
@@ -1292,7 +1295,7 @@ async def weather_maps() -> WeatherMapsResponse:
     nowcast = []
     animation = None
     latest_observation = max(timestamps) if timestamps else 0
-    nowcast_version = f"n{latest_observation}.{_weather_model_version()}"
+    nowcast_version = f"n{latest_observation}.{_weather_model_version()}.{RADAR_BLUR_REVISION}"
     if nowcast_store is not None:
         nc_timestamps = await nowcast_store.get_timestamps()
         # Drop nowcast slots that duplicate the newest past frame: during
@@ -1317,7 +1320,7 @@ async def weather_maps() -> WeatherMapsResponse:
                     RadarTimestamp(
                         time=frame.timestamp,
                         path=f"/v2/radar/{frame.timestamp}",
-                        version=f"a{frame.timestamp}",
+                        version=f"a{frame.timestamp}.{RADAR_BLUR_REVISION}",
                     )
                     for frame in animation_frames
                     if frame.period == "past"
@@ -1488,7 +1491,7 @@ def _shared_tile_key(
         f"{timestamp}-v{version}-{z}-{x}-{y}-{tile_size}-"
         f"{int(smooth)}{int(snow)}-{color}-{ext}-q{settings.webp_quality}"
         f"-m{display_min_dbz}"
-    )
+    ) + (f"-{RADAR_BLUR_REVISION}" if smooth else "")
 
 
 def _shared_overlay_key(
@@ -1518,7 +1521,7 @@ def _shared_overlay_key(
         f"q{settings.webp_quality}-a{arrow_style}-k{cell_style}-"
         f"g{lightning_fingerprint}-G{lightning_style or '-'}"
         f"-m{display_min_dbz}"
-    )
+    ) + (f"-{RADAR_BLUR_REVISION}" if smooth else "")
 
 
 _INT_RE = re.compile(r"^-?\d+$")
@@ -1654,6 +1657,10 @@ async def _radar_window(
 
         async def get_component(tx: int, ty: int) -> TileGeometry:
             geom_key = (timestamp, z, tx, ty, tile_size, smooth, snow)
+            if smooth:
+                # The stitched canvas applies the largest component blur
+                # radius to the entire window. Keep its original donor.
+                geom_key += (_LEGACY_BLUR_GEOMETRY,)
             geom = tile_cache.get(geom_key)
             if geom is not None:
                 return geom
@@ -1676,6 +1683,7 @@ async def _radar_window(
                     frame_timestamp=timestamp,
                     nowcast_blend=nowcast_blend,
                     precip_mask=precip_mask,
+                    legacy_blur_donor=True,
                 )
             tile_cache.put(geom_key, geom)
             return geom
@@ -1740,10 +1748,8 @@ async def _motion_geometry(
     tile_size: int,
 ):
     """Load one cached post-composite geometry for the motion endpoint."""
-    # Match the public site's smooth + snow-capable radar geometry so the
-    # expensive composite can be reused. Its overlap padding also gives
-    # optical flow context across tile edges, avoiding visible motion seams.
-    geom_key = (timestamp, z, x, y, tile_size, True, True)
+    # Keep the original overlap padding for existing motion tile URLs.
+    geom_key = (timestamp, z, x, y, tile_size, True, True, _LEGACY_BLUR_GEOMETRY)
     geometry = tile_cache.get(geom_key)
     if geometry is not None:
         return geometry
@@ -1776,6 +1782,7 @@ async def _motion_geometry(
             frame_timestamp=timestamp,
             nowcast_blend=nowcast_blend,
             precip_mask=precip_mask,
+            legacy_blur_donor=True,
         )
         tile_cache.put(geom_key, computed)
         return computed

@@ -10,7 +10,8 @@ from PIL import Image, ImageFilter
 pytestmark = pytest.mark.tiles
 
 from librewxr.colors.schemes import SCHEME_NAMES
-from librewxr.data.regions import REGIONS
+from librewxr.data.regions import REGIONS, RegionDef
+from librewxr.tiles import renderer
 from librewxr.tiles.cache import TileCache
 from librewxr.tiles.coordinates import (
     COMPOSITE_HEIGHT,
@@ -18,6 +19,7 @@ from librewxr.tiles.coordinates import (
     compute_blur_radius,
     region_pixel_indices_fractional_padded,
     region_pixel_indices_padded,
+    tile_pixel_latlon_axes,
 )
 from librewxr.native_weather import sample_radar_bilinear
 from librewxr.tiles.png_palette import _PALETTE_MIN_COLORS, encode_png
@@ -108,6 +110,63 @@ class TestRenderCoverageTile:
         tile = render_coverage_tile(regions, z=4, x=3, y=5, tile_size=256)
         img = Image.open(io.BytesIO(tile))
         assert img.size == (256, 256)
+
+
+@pytest.mark.parametrize("fine_claim", ["probe", "narrow", "absent"])
+def test_smooth_blur_uses_the_finest_covering_region(monkeypatch, fine_claim):
+    fine = RegionDef(name="FINE", west=0, east=2, south=0, north=2, pixel_size=0.01, group="TEST")
+    coarse = RegionDef(name="COARSE", west=0, east=2, south=0, north=2, pixel_size=0.04, group="TEST")
+    z, x, y, size = 8, 128, 127, 256
+    lats, lons = tile_pixel_latlon_axes(z, x, y, size)
+    selected_index = 128 if fine_claim == "probe" else 62
+    calls = []
+
+    def coverage(name, probe_lats, probe_lons):
+        shape = np.broadcast_shapes(probe_lats.shape, probe_lons.shape)
+        calls.append((name, shape))
+        if name == coarse.name:
+            return np.ones(shape, dtype=bool)
+        if fine_claim == "absent":
+            return np.zeros(shape, dtype=bool)
+        return (probe_lats == lats[selected_index]) & (probe_lons == lons[selected_index])
+
+    def composite(_frames, _regions, _z, _x, _y, tile_size, _smooth, _use_blur, pad, _timings):
+        width = tile_size + 2 * pad
+        return np.full((width, width), 128, dtype=np.uint8)
+
+    monkeypatch.setattr(renderer, "overlapping_regions", lambda *_: [fine, coarse])
+    monkeypatch.setattr(renderer, "sample_coverage", coverage)
+    monkeypatch.setattr(renderer, "_composite_regions", composite)
+    monkeypatch.setattr(renderer, "compute_blur_radius", lambda region, *_: 1.0 if region is fine else 7.1)
+    frames = {name: np.ones((2, 2), dtype=np.uint8) for name in (fine.name, coarse.name)}
+
+    adjusted = compute_tile_geometry(frames, z, x, y, size, smooth=True)
+    legacy = compute_tile_geometry(frames, z, x, y, size, smooth=True, legacy_blur_donor=True)
+    plain = compute_tile_geometry(frames, z, x, y, size)
+
+    assert adjusted.blur_radius == (7.1 if fine_claim == "absent" else 1.0)
+    assert adjusted.blur_downsample == (2 if fine_claim == "absent" else 1)
+    assert adjusted.pad == (22 if fine_claim == "absent" else 3)
+    assert legacy.blur_radius == 1.0
+    assert plain.blur_radius == 0.0
+    expected = [(fine.name, (3, 3))]
+    if fine_claim != "probe":
+        expected.append((fine.name, (size, size)))
+    if fine_claim == "absent":
+        expected.append((coarse.name, (size, size)))
+    assert calls == expected
+
+
+@pytest.mark.parametrize("radius, factor", [(6, 2), (8, 2), (12, 4), (16, 4)])
+def test_reduced_grid_blur_stays_close_to_full_gaussian(radius, factor):
+    blocks = np.random.default_rng(42).integers(0, 256, (12, 12, 4), dtype=np.uint8)
+    rgba = blocks.repeat(32, axis=0).repeat(32, axis=1)
+    expected = _blur_rgba(rgba, radius)
+    actual = _blur_rgba(rgba, radius, downsample=factor)
+
+    diff = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
+    assert np.percentile(diff, 99) <= 5
+    assert diff.max() <= 9
 
 
 class TestTileGeometryCache:

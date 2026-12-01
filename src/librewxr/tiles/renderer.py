@@ -26,6 +26,7 @@ from librewxr.tiles.coordinates import (
     region_pixel_indices_fractional_padded,
     region_pixel_indices_padded,
     tile_bounds,
+    tile_pixel_latlon_axes,
     tile_pixel_latlons,
     tile_pixel_latlons_padded,
 )
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Included in catalog versions and shared cache keys for smoothed tiles.
+RADAR_BLUR_REVISION = "b2"
 
 
 def _stage_start(timings: dict[str, int] | None) -> int:
@@ -79,7 +83,7 @@ def _sample_nwp_tile(
     return nwp_chain.sample(lat_grid, lon_grid, timestamp, bilinear=bilinear)
 
 
-def _blur_rgba(rgba: np.ndarray, radius: float) -> np.ndarray:
+def _blur_rgba(rgba: np.ndarray, radius: float, *, downsample: int = 1) -> np.ndarray:
     """Gaussian-blur all RGBA channels using OpenCV's native kernel.
 
     Pillow's GaussianBlur split/merged four channel images around two
@@ -88,13 +92,22 @@ def _blur_rgba(rgba: np.ndarray, radius: float) -> np.ndarray:
     The geometry is padded before this step, so the border mode only affects
     the already-discarded outer fringe in normal render paths.
     """
-    return cv2.GaussianBlur(
+    height, width = rgba.shape[:2]
+    if downsample > 1:
+        rgba = cv2.resize(
+            rgba, (width // downsample, height // downsample), interpolation=cv2.INTER_AREA,
+        )
+        radius /= downsample
+    result = cv2.GaussianBlur(
         rgba,
         (0, 0),
         sigmaX=radius,
         sigmaY=radius,
         borderType=cv2.BORDER_REPLICATE,
     )
+    if downsample > 1:
+        return cv2.resize(result, (width, height), interpolation=cv2.INTER_LINEAR)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +147,7 @@ class TileGeometry:
     # vocabulary in the transparent return sites of
     # ``compute_tile_geometry`` / ``_compute_nwp_only_geometry``.
     fast_path: str | None = None
+    blur_downsample: int = 1
 
     @classmethod
     def transparent(cls, tile_size: int, fast_path: str | None = None) -> "TileGeometry":
@@ -207,6 +221,25 @@ def transparent_fast_path_label(
     return None
 
 
+def _select_blur_region(
+    regions: list[RegionDef], z: int, x: int, y: int, tile_size: int,
+) -> RegionDef:
+    """Select the finest region whose coverage claims a core pixel."""
+    finest = regions[0]
+    lats, lons = tile_pixel_latlon_axes(z, x, y, tile_size)
+    probe = [0, tile_size // 2, tile_size - 1]
+    if sample_coverage(finest.name, lats[probe, None], lons[None, probe]).any():
+        return finest
+
+    # A narrow strip or an island can miss the probe. Check every core
+    # pixel before falling through to a coarser donor. Broadcasting the
+    # axes avoids building or publishing an extra full coordinate grid.
+    for region in regions:
+        if sample_coverage(region.name, lats[:, None], lons[None, :]).any():
+            return region
+    return finest
+
+
 def compute_tile_geometry(
     frame_regions: dict[str, np.ndarray],
     z: int,
@@ -221,6 +254,8 @@ def compute_tile_geometry(
     nowcast_blend: float | None = None,
     precip_mask=None,  # PrecipMaskStore | None — multi-mode only
     stage_timings: dict[str, int] | None = None,
+    *,
+    legacy_blur_donor: bool = False,
 ) -> TileGeometry:
     """Compute the cacheable geometry for a tile.
 
@@ -252,10 +287,10 @@ def compute_tile_geometry(
 
     # Determine blur radius from local geometry: scale Gaussian kernel
     # to the number of tile pixels covered by a single region pixel.
-    # Uses the highest-priority (finest) region's Jacobian so that mixed
-    # coarse + fine tiles size their blur to the resolution that's
-    # actually visible at the center.
+    # A fine region's bbox may include ocean that only coarse radar
+    # actually covers. Windows and motion keep their original padding.
     single_fractional_coordinates = None
+    blur_downsample = 1
     stage_started = _stage_start(stage_timings)
     if smooth and len(regions_with_data) == 1:
         single_fractional_coordinates = region_pixel_indices_fractional_masked(
@@ -265,14 +300,27 @@ def compute_tile_geometry(
             regions_with_data[0], z, x, y, tile_size,
             fractional_coordinates=single_fractional_coordinates,
         )
+    elif smooth and settings.smooth_radius > 0:
+        donor = regions_with_data[0] if legacy_blur_donor else _select_blur_region(
+            regions_with_data, z, x, y, tile_size,
+        )
+        blur_radius = compute_blur_radius(donor, z, x, y, tile_size)
+        # A broad Gaussian remains smooth on a reduced grid when its
+        # reduced radius is at least three pixels. Only take this path
+        # for the newly adjusted donor, keeping other renders identical.
+        if donor is not regions_with_data[0]:
+            if blur_radius >= 12 and tile_size % 4 == 0:
+                blur_downsample = 4
+            elif blur_radius >= 6 and tile_size % 2 == 0:
+                blur_downsample = 2
     else:
-        blur_radius = compute_blur_radius(
-            regions_with_data[0], z, x, y, tile_size,
-        ) if smooth else 0.0
+        blur_radius = 0.0
     _stage_finish(stage_timings, "coordinates", stage_started)
 
     use_blur = blur_radius >= 0.5
     pad = int(blur_radius * 3) if use_blur else 0
+    # Align reduced-grid cells with the tile core across tile boundaries.
+    pad += (-pad) % blur_downsample
 
     # Single-region fast path (99%+ of tiles)
     if len(regions_with_data) == 1:
@@ -363,6 +411,7 @@ def compute_tile_geometry(
         tile_size=tile_size,
         pad=pad,
         blur_radius=blur_radius,
+        blur_downsample=blur_downsample,
     )
 
 
@@ -489,7 +538,7 @@ def present_tile(
 
     if geom.blur_radius >= 0.5:
         stage_started = _stage_start(stage_timings)
-        rgba = _blur_rgba(rgba, geom.blur_radius)
+        rgba = _blur_rgba(rgba, geom.blur_radius, downsample=geom.blur_downsample)
         if geom.pad > 0:
             rgba = rgba[
                 geom.pad:geom.pad + geom.tile_size,

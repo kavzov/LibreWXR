@@ -197,7 +197,7 @@ class TestWeatherMapsEndpoint:
         # past is sorted oldest-first; ts_prev was added first (earlier)
         assert past[0]["time"] == ts_prev
         assert past[0]["path"] == f"/v2/radar/{ts_prev}"
-        assert past[0]["version"] == f"r{ts_prev}.1"
+        assert past[0]["version"] == f"r{ts_prev}.1.{routes.RADAR_BLUR_REVISION}"
 
     def test_animation_metadata_is_separate_and_tile_is_renderable(self, client):
         c, ts, ts_prev = client
@@ -220,7 +220,7 @@ class TestWeatherMapsEndpoint:
             assert animation["past"] == [{
                 "time": animation_ts,
                 "path": f"/v2/radar/{animation_ts}",
-                "version": f"a{animation_ts}",
+                "version": f"a{animation_ts}.{routes.RADAR_BLUR_REVISION}",
             }]
             assert animation["nowcast"] == []
 
@@ -827,6 +827,20 @@ class TestSharedTileStoreIntegration:
     request serves the same bytes from the store with geometry computation
     completely bypassed.
     """
+
+    @pytest.mark.parametrize("smooth", [False, True])
+    def test_blur_revision_versions_only_smoothed_shared_tiles(self, smooth, monkeypatch):
+        def keys():
+            return (
+                routes._shared_tile_key(100, 1, 4, 3, 6, 256, smooth, False, 2, "png"),
+                routes._shared_overlay_key(
+                    100, 1, 2, 3, 4, 3, 6, 256, smooth, False, 2, "png", "light", "",
+                ),
+            )
+
+        previous = keys()
+        monkeypatch.setattr(routes, "RADAR_BLUR_REVISION", "test-other")
+        assert tuple(new != old for new, old in zip(keys(), previous)) == (smooth, smooth)
 
     def test_shared_store_serves_without_recompute(self, client, tmp_path, monkeypatch):
         """First request publishes; second request is served from the store.

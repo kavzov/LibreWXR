@@ -277,6 +277,24 @@ class TestRadarWindow:
         assert resp.headers["content-type"] == "image/png"
         assert _png_size(resp.content) == (256, 256)
 
+    def test_smooth_window_components_keep_their_own_geometry(self, client, monkeypatch):
+        c, ts, _ = client
+        calls = []
+        compute = routes.compute_tile_geometry
+
+        def capture(**kwargs):
+            calls.append(kwargs)
+            return compute(**kwargs)
+
+        routes.tile_cache.clear()
+        monkeypatch.setattr(routes, "compute_tile_geometry", capture)
+        assert c.get(f"/v2/radar/{ts}/256/5/37.0/-95.5/2/1_1.png").status_code == 200
+        assert calls and all(call["legacy_blur_donor"] for call in calls)
+        for call in calls:
+            key = (ts, call["z"], call["x"], call["y"], 256, True, True)
+            assert routes.tile_cache.get(key) is None
+            assert routes.tile_cache.get(key + (routes._LEGACY_BLUR_GEOMETRY,)) is not None
+
     def test_webp_window_200(self, client):
         c, ts, _ = client
         resp = c.get(f"/v2/radar/{ts}/256/5/37.0/-95.5/2/0_0.webp")

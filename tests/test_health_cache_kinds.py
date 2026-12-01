@@ -19,6 +19,7 @@ def test_present_key_length_matches_radar_tile():
 @pytest.mark.parametrize("key, kind", [
     (("sat", TS, 3, 1, 2), "sat"),
     ((TS, 6, 33, 21, 256, True, False), "geometry"),
+    ((TS, 6, 33, 21, 256, True, False, "legacy-blur"), "geometry"),
     (PRESENT, "present"),
     (PRESENT[:-1] + (15.0,), "present"),  # with a min_dbz threshold
     (PRESENT + ("light", "", 4, 0, "dots", "3-1790000000"), "overlay"),
