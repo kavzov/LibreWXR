@@ -29,10 +29,16 @@ from librewxr.sources.regional.north_america.usa.radar.mrms import (
 )
 from librewxr.data.store import FrameStore, RadarFrame
 from librewxr.sources import collect_radar_contributions
-from librewxr.sources._base import NWPContribution, SatelliteContribution, RadarObservation
+from librewxr.sources._base import (
+    NWPContribution, RadarObservation, RadarSource, SatelliteContribution,
+)
 from librewxr.tiles.cache import TileCache
 
 logger = logging.getLogger(__name__)
+
+
+class _RadarFetchTimeout(TimeoutError):
+    """The pipeline's deadline expired while fetching a radar source."""
 
 
 class RadarFetcher:
@@ -789,10 +795,7 @@ class RadarFetcher:
                 if region.name in have and region.name not in carried:
                     continue
                 source = self._sources[region.name]
-                if source_type == "live":
-                    tasks.append(_bounded_fetch(sem, source.fetch_frame(region, source_arg)))
-                else:
-                    tasks.append(_bounded_fetch(sem, source.fetch_archive_frame(region, source_arg)))
+                tasks.append(_bounded_fetch(sem, source, region, source_arg))
                 task_meta.append((ts, region, source_type, source_arg))
 
         radar_start = time.monotonic()
@@ -812,19 +815,21 @@ class RadarFetcher:
 
         # Per-result post-processing (fallback, CACOMP blend, despeckle)
         # touches only its own result, so all finalization coroutines fan
-        # out under one gather instead of serialising each result's
-        # awaits.  Exception results keep their inline warning + skip;
-        # gather preserves the order of the coroutines passed, so the
-        # merge pass below zips back 1:1 in the original result order.
+        # out under one gather instead of serialising each result's awaits.
+        # A deadline miss is treated as missing data so the configured
+        # fallback gets its own attempt. Other source errors are skipped.
         post_start = time.monotonic()
         finalize_coros: list[Awaitable[np.ndarray | None]] = []
         finalize_meta: list[tuple[int, RegionDef, str, int | datetime]] = []
         for (ts, region, source_type, source_arg), result in zip(task_meta, results):
             if isinstance(result, Exception):
                 logger.warning(
-                    "Failed to fetch %s for ts=%d: %s", region.name, ts, result
+                    "Failed to fetch %s for ts=%d: %s",
+                    region.name, ts, str(result) or type(result).__name__,
                 )
-                continue
+                if not isinstance(result, _RadarFetchTimeout):
+                    continue
+                result = None
             observed_at = ts
             if isinstance(result, RadarObservation):
                 observed_at = result.observed_at
@@ -1005,15 +1010,14 @@ class RadarFetcher:
         Extracted from the result loop in ``_fetch_timestamps`` so every
         result's per-result awaits (cross-source fallback, CACOMP blend,
         worker-thread despeckle) overlap under a single gather instead of
-        serialising result after result.  The logic is byte-identical to
-        the old inline pass: returns the final array, or ``None`` when the
-        result was a silent drop (the caller then skips the slot).
+        serialising result after result. Returns the final array or ``None``
+        when neither primary nor fallback supplied a frame.
         """
         if result is None:
             # MRMS fallback: if MRMS returned None, try IEM for US
             # regions (when na_source=mrms_fallback) or MSC standalone
             # for CACOMP (when ca_source=mrms_with_msc_blend).
-            fallback_result = await self._try_fallback(region, ts, source_type, source_arg)  # noqa: E501
+            fallback_result = await self._try_fallback(region, source_arg)
             if fallback_result is not None:
                 result = fallback_result
             else:
@@ -1036,7 +1040,7 @@ class RadarFetcher:
                 and region.name == "CACOMP"
                 and self._cacomp_msc_source is not None
             ):
-                result = await self._blend_cacomp(result, region, ts, source_type, source_arg)  # noqa: E501
+                result = await self._blend_cacomp(result, region, source_arg)
 
         if settings.despeckle_min_neighbors > 0:
             # Full-region numpy convolution (USCOMP ~63 MB) — run in
@@ -1050,8 +1054,6 @@ class RadarFetcher:
     async def _try_fallback(
         self,
         region: RegionDef,
-        ts: int,
-        source_type: str,
         source_arg: int | datetime,
     ) -> np.ndarray | None:
         """Cross-source fallback when the primary returned None.
@@ -1073,39 +1075,30 @@ class RadarFetcher:
             and self._iem_fallback is not None
         ):
             logger.info("MRMS failed for %s, falling back to IEM", region.name)
-            try:
-                if source_type == "live":
-                    return await self._iem_fallback.fetch_frame(region, source_arg)
-                else:
-                    return await self._iem_fallback.fetch_archive_frame(region, source_arg)
-            except Exception:
-                logger.exception("IEM fallback also failed for %s", region.name)
-                return None
-
+            source, name = self._iem_fallback, "IEM"
         # CACOMP MRMS-failure fallback to MSC standalone (gated by ca_source).
-        if (
+        elif (
             self._ca_source == "mrms_with_msc_blend"
             and region.name == "CACOMP"
             and self._cacomp_msc_source is not None
         ):
             logger.info("MRMS failed for CACOMP, falling back to MSC standalone")
-            try:
-                if source_type == "live":
-                    return await self._cacomp_msc_source.fetch_frame(region, source_arg)
-                else:
-                    return await self._cacomp_msc_source.fetch_archive_frame(region, source_arg)
-            except Exception:
-                logger.exception("MSC fallback also failed for CACOMP")
-                return None
+            source, name = self._cacomp_msc_source, "MSC"
+        else:
+            return None
 
+        try:
+            return await _fetch_radar_frame(source, region, source_arg)
+        except _RadarFetchTimeout as exc:
+            logger.warning("%s fallback for %s: %s", name, region.name, exc)
+        except Exception:
+            logger.exception("%s fallback also failed for %s", name, region.name)
         return None
 
     async def _blend_cacomp(
         self,
         mrms_data: np.ndarray,
         region: RegionDef,
-        ts: int,
-        source_type: str,
         source_arg: int | datetime,
     ) -> np.ndarray:
         """Blend MRMS and MSC Canada data for CACOMP.
@@ -1117,10 +1110,9 @@ class RadarFetcher:
         msc_data: np.ndarray | None = None
         if self._cacomp_msc_source is not None:
             try:
-                if source_type == "live":
-                    msc_data = await self._cacomp_msc_source.fetch_frame(region, source_arg)
-                else:
-                    msc_data = await self._cacomp_msc_source.fetch_archive_frame(region, source_arg)
+                msc_data = await _fetch_radar_frame(self._cacomp_msc_source, region, source_arg)
+            except _RadarFetchTimeout as exc:
+                logger.warning("MSC Canada fetch during CACOMP blend: %s", exc)
             except Exception:
                 logger.exception("MSC Canada fetch failed during CACOMP blend")
 
@@ -1141,15 +1133,30 @@ class RadarFetcher:
         )
 
 
-async def _bounded_fetch(sem: asyncio.Semaphore, coro: Awaitable) -> object:
-    """Run a single fetch coroutine under the radar fetch-concurrency semaphore.
-
-    Wraps an already-created (but not yet scheduled) coroutine object so
-    the gather in ``_fetch_timestamps`` can hand each task a semaphore
-    slot without starting any fetch ahead of the gather.
-    """
+async def _bounded_fetch(
+    sem: asyncio.Semaphore, source: RadarSource, region: RegionDef,
+    source_arg: int | datetime,
+) -> np.ndarray | RadarObservation | None:
+    """Acquire a primary fetch slot before starting its deadline."""
     async with sem:
-        return await coro
+        return await _fetch_radar_frame(source, region, source_arg)
+
+
+async def _fetch_radar_frame(
+    source: RadarSource, region: RegionDef, source_arg: int | datetime,
+) -> np.ndarray | RadarObservation | None:
+    """Apply the same deadline to each primary, fallback, or blend fetch."""
+    timeout = settings.radar_fetch_timeout
+    deadline = asyncio.timeout(timeout if timeout > 0 else None)
+    try:
+        async with deadline:
+            if isinstance(source_arg, datetime):
+                return await source.fetch_archive_frame(region, source_arg)
+            return await source.fetch_frame(region, source_arg)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        raise _RadarFetchTimeout(f"exceeded the {timeout:g}s overall radar fetch limit") from None
 
 
 def _blend_cacomp_arrays(

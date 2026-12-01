@@ -1374,6 +1374,15 @@ Maximum number of radar region-frame fetches (live or archive) running in parall
 
 8 caps transient decode RAM around 1.6 GB; raise on fatter rigs to shorten backfill wall time.
 
+### `LIBREWXR_RADAR_FETCH_TIMEOUT`
+
+Overall deadline in seconds for each live or archive radar source attempt, including fallback and blend downloads. The primary timer starts after the fetch acquires a concurrency slot. A primary timeout is treated as missing data, so a configured fallback can try with its own deadline. A timed-out blend still uses the primary data.
+
+| | |
+|---|---|
+| **Default** | `180` |
+| **Type** | nonnegative number, `0` disables the deadline |
+
 ---
 
 ## Nowcasting

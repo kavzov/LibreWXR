@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Joshua Kimsey
 import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
 
 import numpy as np
 import pytest
 
 pytestmark = pytest.mark.store
 
+from librewxr.config import settings
 from librewxr.data.fetcher import RadarFetcher
 from librewxr.data.radar_cache import RadarFrameCache
 from librewxr.data.regions import RegionDef
@@ -225,6 +228,113 @@ def _build_fetcher(store, tile_cache, radar_cache, region):
     fetcher._cacomp_msc_available = None
     fetcher._on_cycle_complete = None
     return fetcher, source
+
+
+async def _stall_fetch(*_args):
+    await asyncio.Event().wait()
+
+
+class TestRadarFetchTimeout:
+    @pytest.fixture
+    def region(self):
+        return RegionDef(
+            name="SLOW", west=0, east=1, south=0, north=1,
+            pixel_size=0.1, group="US", grid_width=10, grid_height=10,
+        )
+
+    @pytest.mark.parametrize("source_type", ["live", "archive"])
+    async def test_slow_source_does_not_block_queued_region(
+        self, region, source_type, monkeypatch, caplog,
+    ):
+        store = FrameStore(max_frames=2)
+        fetcher, slow = _build_fetcher(store, TileCache(max_mb=1), None, region)
+        healthy_region = replace(region, name="HEALTHY")
+        fetcher._enabled_regions.append(healthy_region)
+        healthy = _FakeSource()
+        fetcher._sources[healthy_region.name] = healthy
+        monkeypatch.setattr(settings, "radar_fetch_timeout", 0.01)
+        monkeypatch.setattr(settings, "radar_fetch_concurrency", 1)
+        monkeypatch.setattr(slow, "fetch_frame", _stall_fetch)
+        monkeypatch.setattr(slow, "fetch_archive_frame", _stall_fetch)
+
+        ts = 1000
+        source_arg = 0 if source_type == "live" else datetime.fromtimestamp(ts, timezone.utc)
+        await asyncio.wait_for(fetcher._fetch_timestamps([(ts, source_type, source_arg)]), 1)
+
+        frame = await store.get_frame(ts)
+        assert set(frame.regions) == {healthy_region.name}
+        assert "SLOW for ts=1000: exceeded the 0.01s overall radar fetch limit" in caplog.text
+        if source_type == "live":
+            assert healthy.live_calls == [(healthy_region.name, 0)]
+        else:
+            assert healthy.archive_calls == [(healthy_region.name, ts)]
+
+    async def test_primary_timeout_allows_iem_fallback(self, region, monkeypatch):
+        region = replace(region, name="USCOMP")
+        store = FrameStore(max_frames=2)
+        fetcher, primary = _build_fetcher(store, TileCache(max_mb=1), None, region)
+        fetcher._na_source = "mrms_fallback"
+        fetcher._iem_fallback = _FakeSource()
+        monkeypatch.setattr(settings, "radar_fetch_timeout", 0.01)
+        monkeypatch.setattr(primary, "fetch_frame", _stall_fetch)
+
+        await asyncio.wait_for(fetcher._fetch_timestamps([(1000, "live", 0)]), 1)
+
+        assert fetcher._iem_fallback.live_calls == [("USCOMP", 0)]
+        assert (await store.get_frame(1000)).observation_time("USCOMP") == 1000
+
+    @pytest.mark.parametrize("route", ["iem", "msc", "blend"])
+    async def test_secondary_timeout_preserves_other_radar_data(
+        self, region, route, monkeypatch, caplog,
+    ):
+        region = replace(region, name="USCOMP", group="US") if route == "iem" else replace(
+            region, name="CACOMP", group="CANADA",
+        )
+        store = FrameStore(max_frames=2)
+        fetcher, primary = _build_fetcher(store, TileCache(max_mb=1), None, region)
+        neighbor = replace(region, name="HEALTHY")
+        fetcher._enabled_regions.append(neighbor)
+        fetcher._sources[neighbor.name] = _FakeSource()
+        secondary = _FakeSource()
+        monkeypatch.setattr(settings, "radar_fetch_timeout", 0.01)
+        monkeypatch.setattr(secondary, "fetch_frame", _stall_fetch)
+        monkeypatch.setattr(secondary, "fetch_archive_frame", _stall_fetch)
+
+        if route == "iem":
+            fetcher._na_source = "mrms_fallback"
+            fetcher._iem_fallback = secondary
+        else:
+            fetcher._ca_source = "mrms_with_msc_blend"
+            fetcher._cacomp_msc_source = secondary
+        if route != "blend":
+            primary.next_return = None
+
+        when = datetime.fromtimestamp(1000, timezone.utc)
+        await asyncio.wait_for(fetcher._fetch_timestamps([(1000, "archive", when)]), 1)
+
+        frame = await store.get_frame(1000)
+        assert neighbor.name in frame.regions
+        if route == "blend":
+            np.testing.assert_array_equal(frame.regions[region.name], primary._build_array(region))
+            assert fetcher._cacomp_msc_available is False
+        else:
+            assert region.name not in frame.regions
+        assert "exceeded the 0.01s overall radar fetch limit" in caplog.text
+
+    async def test_zero_disables_the_deadline(self, region, monkeypatch):
+        store = FrameStore(max_frames=2)
+        fetcher, source = _build_fetcher(store, TileCache(max_mb=1), None, region)
+        monkeypatch.setattr(settings, "radar_fetch_timeout", 0)
+        fetch_frame = source.fetch_frame
+
+        async def yielding_fetch(*args):
+            await asyncio.sleep(0)
+            return await fetch_frame(*args)
+
+        monkeypatch.setattr(source, "fetch_frame", yielding_fetch)
+        await fetcher._fetch_timestamps([(1000, "live", 0)])
+
+        assert region.name in (await store.get_frame(1000)).regions
 
 
 class TestFetcherRadarCacheWiring:

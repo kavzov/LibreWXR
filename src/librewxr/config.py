@@ -651,6 +651,9 @@ class Settings(BaseSettings):
     # decode RAM around 1.6 GB; raise on fatter rigs to shorten backfill
     # wall time.
     radar_fetch_concurrency: int = 8
+    # Deadline per radar source attempt, including fallback and blend downloads.
+    # The timer starts when the fetch starts, after any semaphore wait.
+    radar_fetch_timeout: float = Field(default=180.0, ge=0, allow_inf_nan=False)
     cors_origins: list[str] = ["*"]
 
     @model_validator(mode="before")
