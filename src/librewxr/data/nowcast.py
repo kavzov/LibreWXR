@@ -296,6 +296,11 @@ class NowcastStore:
         # shipped via state.json so render workers can key shared-store
         # overlay tiles by flow content identity.
         self._flow_version: int = 0
+        # Observation the current frames were extrapolated from:
+        # ``(timestamp, FrameStore content version)``.  Names the frames'
+        # content in immutable radar data URLs; None until the first
+        # generation (or from a snapshot written before it existed).
+        self._anchor: tuple[int, int] | None = None
         self._lock = asyncio.Lock()
         if cache_dir is not None:
             self._memmap_dir = Path(cache_dir) / "nowcast"
@@ -410,8 +415,12 @@ class NowcastStore:
 
     async def replace_all(
         self, frames: list[NowcastFrame],
+        anchor: tuple[int, int] | None = None,
     ) -> list[int]:
         """Atomically replace all nowcast frames.
+
+        ``anchor`` is the ``(timestamp, content version)`` of the newest
+        observation the frames were extrapolated from.
 
         Returns the timestamps of the old frames that were removed
         (for tile cache invalidation).
@@ -434,7 +443,15 @@ class NowcastStore:
                     )
 
             self._frames = {f.timestamp: f for f in frames}
+            self._anchor = (
+                (int(anchor[0]), int(anchor[1])) if anchor is not None else None
+            )
             return old_timestamps
+
+    @property
+    def anchor(self) -> tuple[int, int] | None:
+        """``(timestamp, version)`` of the observation behind the frames."""
+        return self._anchor
 
     async def get_frame(
         self, timestamp: int,
@@ -595,6 +612,7 @@ class NowcastStore:
         self._animation_frames.clear()
         self._flows.clear()
         self._nwp_flow = None
+        self._anchor = None
 
     def __getstate__(self) -> dict | None:
         """Serialize state for cross-process reload (multi-worker mode).
@@ -662,6 +680,7 @@ class NowcastStore:
             "flows": flows_state,
             "nwp_flow": nwp_flow_state,
             "flow_version": self._flow_version,
+            "anchor": list(self._anchor) if self._anchor is not None else None,
         }
 
     def __setstate__(self, state: dict) -> None:
@@ -775,6 +794,11 @@ class NowcastStore:
         self._animation_frames = new_animation_frames
         self._flows = new_flows
         self._nwp_flow = new_nwp_flow
+        anchor_state = state.get("anchor")
+        self._anchor = (
+            (int(anchor_state[0]), int(anchor_state[1]))
+            if anchor_state is not None else None
+        )
         if "flow_version" in state:
             self._flow_version = int(state["flow_version"])
         else:
@@ -961,7 +985,14 @@ class NowcastGenerator:
                 await self._nowcast_store.replace_nwp_flow(None)
 
             if extrapolate and nowcast_frames:
-                old_timestamps = await self._nowcast_store.replace_all(nowcast_frames)
+                frame_version = getattr(self._store, "frame_version", None)
+                anchor_version = (
+                    frame_version(latest_ts) if frame_version is not None else None
+                )
+                old_timestamps = await self._nowcast_store.replace_all(
+                    nowcast_frames,
+                    anchor=(latest_ts, anchor_version or 0),
+                )
                 if self._cache is not None:
                     for ts in old_timestamps:
                         self._cache.invalidate_timestamp(ts)
