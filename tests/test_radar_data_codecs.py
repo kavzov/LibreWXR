@@ -22,6 +22,7 @@ from librewxr.tiles.radar_data import (
     FLAG_SNOW,
     RADAR_DATA_FRAME_PATTERN,
     RADAR_DATA_TILE_SIZE,
+    chain_model_token,
     clear_radar_provenance_cache,
     constant_radar_data_png,
     encode_data_png,
@@ -117,6 +118,43 @@ def test_token_order_follows_content_age():
     later = parse_frame_token(nowcast_frame_token(ts + 600, ts, 1, old_model))
     earlier = parse_frame_token(nowcast_frame_token(ts + 600, ts - 300, 4, new_model))
     assert later.order > earlier.order
+
+
+class _IFS:
+    def __init__(self, version):
+        self.model_version = version
+
+
+class _Regional:
+    def __init__(self, run, count):
+        self.latest_run_iso = run
+        self.frame_count = count
+
+
+def test_chain_model_token_covers_every_source():
+    ifs = _IFS("2026-12-04T00:00:00Z:g1:c3249")
+    hrrr = _Regional("2026-12-04T10:00:00+00:00", 18)
+    token = chain_model_token([ifs, hrrr])
+    assert re.fullmatch(r"m202612041000h[0-9a-f]{8}", token)
+    # Another lead of the same regional run: same order, other digest.
+    more = chain_model_token([ifs, _Regional("2026-12-04T10:00:00+00:00", 19)])
+    assert more != token and more[:13] == token[:13]
+    # IFS content only: the digest still moves.
+    assert chain_model_token([_IFS("2026-12-04T00:00:00Z:g1:c3250"), hrrr]) != token
+    # A newer run anywhere orders the token later.
+    newer = chain_model_token([ifs, _Regional("2026-12-04T11:00:00+00:00", 1)])
+    ts = 1796378100
+    assert parse_frame_token(nowcast_frame_token(ts, ts - 300, 1, newer)).order > parse_frame_token(
+        nowcast_frame_token(ts, ts - 300, 1, token)
+    ).order
+    assert parse_frame_token(nowcast_frame_token(ts, ts - 300, 1, more)).order == parse_frame_token(
+        nowcast_frame_token(ts, ts - 300, 1, token)
+    ).order
+    assert re.match(RADAR_DATA_FRAME_PATTERN, nowcast_frame_token(ts, ts - 300, 1, token))
+    # Order is independent of the chain's order; no runs at all -> m0.
+    assert chain_model_token([hrrr, ifs]) == token
+    assert chain_model_token([]) == "m0"
+    assert chain_model_token([_IFS("unpublished:g0:c0"), _Regional(None, 0)]) == "m0"
 
 
 # --- byte layout --------------------------------------------------------------

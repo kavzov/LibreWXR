@@ -107,6 +107,7 @@ from librewxr.tiles.radar_data import (
     RADAR_DATA_SCHEMES,
     RADAR_DATA_TILE_SIZE,
     constant_radar_data_png,
+    chain_model_token,
     model_token,
     nowcast_frame_token,
     parse_frame_token,
@@ -1603,12 +1604,14 @@ async def _radar_data_frames() -> dict[int, RadarDataFrame]:
     anchor = getattr(nowcast_store, "anchor", None) if nowcast_store is not None else None
     if anchor is not None:
         latest_past = timestamps[-1] if timestamps else None
+        # A nowcast blends into every model of the chain, not just IFS.
+        chain_model = chain_model_token(getattr(nwp_chain, "sources", None) or ())
         for ts in await nowcast_store.get_timestamps():
             if latest_past is not None and ts <= latest_past:
                 continue
             frames[ts] = RadarDataFrame(
                 time=ts,
-                frame=nowcast_frame_token(ts, anchor[0], anchor[1], model),
+                frame=nowcast_frame_token(ts, anchor[0], anchor[1], chain_model),
                 period="nowcast",
             )
     return frames

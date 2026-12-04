@@ -36,6 +36,7 @@ import hashlib
 import io
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 
 import numpy as np
@@ -52,7 +53,8 @@ RADAR_DATA_FORMAT_VERSION = 1
 RADAR_DATA_TILE_SIZE = 256
 RADAR_DATA_MIN_ZOOM = 0
 # A z7 pixel is ~0.75 km at 52 N, finer than the 1 km OPERA grid. Clients
-# overzoom z7 bilinearly; USCOMP (0.005 deg) may later want z8.
+# overzoom z7. No z8, USCOMP included (owner, 2026-12-04): revisit only
+# if US traffic becomes significant.
 RADAR_DATA_MAX_ZOOM = 7
 RADAR_DATA_VALUE_ENCODING = "uint8-n0q"
 RADAR_DATA_DBZ_SCALE = 0.5
@@ -71,12 +73,15 @@ RADAR_DATA_FLAGS = {
 
 # 10-digit unix time, period letter, ordered version parts, model token.
 RADAR_DATA_FRAME_PATTERN = (
-    r"^\d{10}-(?:r\d{1,9}|n\d{10}v\d{1,9})m(?:0|\d{12}g\d{1,6}c\d{1,9})$"
+    r"^\d{10}-(?:r\d{1,9}|n\d{10}v\d{1,9})"
+    r"m(?:0|\d{12}g\d{1,6}c\d{1,9}|\d{12}h[0-9a-f]{8})$"
 )
 _FRAME_RE = re.compile(
     r"^(?P<time>\d{10})-"
     r"(?:r(?P<version>\d{1,9})|n(?P<latest>\d{10})v(?P<latest_version>\d{1,9}))"
-    r"m(?:(?P<nomodel>0)|(?P<ref>\d{12})g(?P<grid>\d{1,6})c(?P<content>\d{1,9}))$"
+    r"m(?:(?P<nomodel>0)"
+    r"|(?P<ref>\d{12})g(?P<grid>\d{1,6})c(?P<content>\d{1,9})"
+    r"|(?P<chain_ref>\d{12})h(?P<digest>[0-9a-f]{8}))$"
 )
 _MODEL_RE = re.compile(r"^(?P<ref>.+):g(?P<grid>\d+):c(?P<content>\d+)$")
 
@@ -109,6 +114,57 @@ def model_token(model_version: str | None) -> str:
     return f"m{digits}g{int(match['grid'])}c{int(match['content'])}"
 
 
+def _run_digits(value) -> str | None:
+    """``YYYYMMDDHHMM`` of an ISO time / ``ECMWFGrid.model_version`` prefix."""
+
+    if not isinstance(value, str):
+        return None
+    match = _MODEL_RE.match(value)
+    text = match["ref"] if match is not None else value
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc)
+    return parsed.strftime("%Y%m%d%H%M")
+
+
+def _source_version(source) -> tuple[str, str | None, tuple]:
+    """``(name, newest run, identity)`` of one NWP chain member.
+
+    IFS carries an explicit ``model_version`` (run, grid, content); the
+    regional grids are identified by their newest run and frame count,
+    which changes whenever a (run, lead) frame is added or dropped.
+    """
+
+    name = type(source).__name__
+    version = getattr(source, "model_version", None)
+    if isinstance(version, str):
+        return name, _run_digits(version), (version,)
+    run = getattr(source, "latest_run_iso", None)
+    count = getattr(source, "frame_count", None)
+    return name, _run_digits(run), (run, count)
+
+
+def chain_model_token(sources) -> str:
+    """Model part of a nowcast token: every NWP source that may fill it.
+
+    ``m{newest run YYYYMMDDHHMM}h{digest}``: the newest run of any source
+    orders tokens, the digest of every source's version tells equal-order
+    tokens apart. ``m0`` when no source has a run.
+    """
+
+    versions = [_source_version(source) for source in sources or ()]
+    runs = [run for _name, run, _identity in versions if run is not None]
+    if not runs:
+        return "m0"
+    digest = hashlib.sha256(
+        repr(sorted((name, identity) for name, _run, identity in versions)).encode()
+    ).hexdigest()[:8]
+    return f"m{max(runs)}h{digest}"
+
+
 def past_frame_token(timestamp: int, frame_version: int, model: str) -> str:
     return f"{timestamp}-r{int(frame_version)}{model}"
 
@@ -125,6 +181,9 @@ def parse_frame_token(token: str) -> FrameToken | None:
         return None
     if match["nomodel"] is not None:
         model = (0, 0, 0)
+    elif match["chain_ref"] is not None:
+        # The digest only distinguishes; equal order + other digest -> 503.
+        model = (int(match["chain_ref"]), 0, 0)
     else:
         model = (int(match["ref"]), int(match["grid"]), int(match["content"]))
     if match["version"] is not None:

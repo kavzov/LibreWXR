@@ -56,25 +56,33 @@ difference.
 ## Frame tokens
 
 ```text
-{time}-r{frame_version}m{model}            past frame
-{time}-n{latest}v{latest_version}m{model}  nowcast frame
+{time}-r{frame_version}m{model}               past frame
+{time}-n{latest}v{latest_version}m{chain}     nowcast frame
 m{model} = m0 | m{YYYYMMDDHHMM}g{grid}c{content}
+m{chain} = m0 | m{YYYYMMDDHHMM}h{digest}
 ```
 
 - `frame_version` is the FrameStore content version of the observation
   (it grows when a late radar region is merged in).
 - A nowcast frame is extrapolated from the newest observation; `latest` and
   `latest_version` name it.
-- `{model}` is the IFS model version (`ECMWFGrid.model_version`: run, grid
-  version, content version). Pixels outside radar coverage and the nowcast
-  blend come from the model, so a model update is a new token. `m0` means
-  no model is loaded.
+- `m{chain}` covers **every** model of the NWP chain, because the nowcast
+  blend and its snow decision may sample any of them: the newest run of any
+  source (`YYYYMMDDHHMM`, UTC) and an 8-hex digest of every source's version
+  (IFS `model_version`; a regional grid's newest run and frame count).
+- `m{model}` of past frames is, for now, the IFS model version
+  (`ECMWFGrid.model_version`: run, grid version, content version). It is
+  being replaced so that past tokens never change after a frame is first
+  built (see "Owner decisions").
+- `m0` means no model is loaded.
 
 The parts are ordered. When a request does not match the worker's current
 token for that time, the server compares them: an older token gets **410**
 (the client re-reads metadata), a token the worker has not loaded yet gets
-**503** with `Retry-After: 5` (another worker is ahead; retry). An
-observation replaces a nowcast slot, never the other way round.
+**503** with `Retry-After: 5` (another worker is ahead; retry). Two chain
+tokens with the same newest run but different digests cannot be ordered and
+get 503: workers converge within one state poll. An observation replaces a
+nowcast slot, never the other way round.
 
 ## Tiles
 
@@ -184,3 +192,26 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
   never served; they age out of the tile cache's LRU.
 - `RADAR_DATA_FORMAT_VERSION` is also the `v1` path segment. Bump it on any
   change to the byte layout, flags, token grammar or geometry inputs.
+
+## Owner decisions (2026-12-04)
+
+1. **Past frames never change token after they are first built.** The
+   model fill is pinned to the frame at first build; the past token is the
+   radar frame version plus the version of the fill model(s) actually used.
+   An IFS (or regional) update does not re-download the timeline. *Open:*
+   which implementation (pinned IFS snapshot per frame, or no model fill in
+   past frames) — awaiting the owner's choice after the measured trade-off.
+2. **Nowcast tokens carry the versions of every model that fills them**
+   (`m{chain}` above). Implemented.
+3. **The palette URL keeps its revision segment**,
+   `palette/{revision}/{scheme}.png`. Proxies route the whole
+   `/v2/radar/data/v1/` prefix.
+4. **No z8**, USCOMP included: data tiles stay z0–7 everywhere. Revisit only
+   if US traffic becomes significant.
+5. **Pipeline and renderers ship together** in one rollout, so nowcast data
+   frames appear at once. Clients must work cleanly with no nowcast frames
+   (past frames only).
+6. **Site proxy route and tile-cache zone** for `/v2/radar/data/v1/` belong to
+   the next stage, following the weather data tiles pattern (site
+   `backend/web/api/radar.js`, `backend/tile-cache/nginx.conf` zone
+   `weather_data`).

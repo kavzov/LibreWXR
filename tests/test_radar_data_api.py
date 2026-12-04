@@ -333,6 +333,39 @@ def test_older_nowcast_is_gone_and_newer_asks_to_retry(radar_api, nowcast):
     _assert_error(client.get(_tile_url(f"{ts}-n{ts_prev(radar_api)}v1m0", *WET)), 410)
 
 
+class _ChainWithSources(_ModelChain):
+    def __init__(self, *sources):
+        self.sources = list(sources)
+
+
+class _Regional:
+    def __init__(self, run, count):
+        self.latest_run_iso = run
+        self.frame_count = count
+
+
+def test_nowcast_tokens_follow_every_chain_model(radar_api, nowcast, monkeypatch):
+    ts, client = radar_api["ts"], radar_api["client"]
+    hrrr = _Regional("2026-12-04T10:00:00+00:00", 18)
+    monkeypatch.setattr(
+        routes, "nwp_chain",
+        _ChainWithSources(_StubModelGrid("2026-12-04T00:00:00Z:g1:c7"), hrrr),
+    )
+    first = _metadata(radar_api)["data"]["frames"][-1]["frame"]
+    assert first.startswith(f"{ts + 600}-n{ts}v1m202612041000h")
+    assert client.get(_tile_url(first, *WET)).status_code == 200
+    past = _metadata(radar_api)["data"]["frames"][0]["frame"]
+
+    hrrr.frame_count = 19  # another lead of the same run
+    second = _metadata(radar_api)["data"]["frames"][-1]["frame"]
+    assert second != first
+    assert _metadata(radar_api)["data"]["frames"][0]["frame"] == past
+    _assert_error(client.get(_tile_url(first, *WET)), 503)  # cannot order: retry
+
+    hrrr.latest_run_iso, hrrr.frame_count = "2026-12-04T11:00:00+00:00", 1
+    _assert_error(client.get(_tile_url(second, *WET)), 410)
+
+
 def ts_prev(api) -> int:
     return api["ts_prev"]
 
