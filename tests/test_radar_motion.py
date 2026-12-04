@@ -106,6 +106,26 @@ def test_ring_keeps_the_newest_entries(store, monkeypatch):
     assert store.motion_entry(1000) is None
 
 
+def test_ring_files_reach_render_workers_through_the_state_generation(tmp_path):
+    from librewxr.data.master_state import apply_state, dump_state, load_state
+
+    cache = tmp_path / "cache"
+    producer = NowcastStore(cache_dir=cache)
+    consumer = NowcastStore()
+    try:
+        _record(producer, 1000, fx=3.0)
+        dump_state({"nowcast_store": producer}, cache)
+        assert apply_state(load_state(cache), {"nowcast_store": consumer}) == ["nowcast_store"]
+        entry = consumer.motion_entry(1000)
+        assert entry is not None and entry.shapes == {"USCOMP": USCOMP_SHAPE}
+        assert "state-generations" in str(entry.flows["USCOMP"].filename)
+        np.testing.assert_array_equal(
+            entry.flows["USCOMP"], producer.motion_entry(1000).flows["USCOMP"],
+        )
+    finally:
+        consumer.cleanup()
+        producer.cleanup()
+
 def test_ring_size_zero_disables_it(store, monkeypatch):
     monkeypatch.setattr(settings, "radar_motion_ring_size", 0)
     assert not _record(store, 1000)

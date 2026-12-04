@@ -789,14 +789,18 @@ class NowcastStore:
                     "timestamp": entry.timestamp,
                     "version": entry.version,
                     "interval": entry.interval,
+                    # Plain [file, dtype, shape] descriptors: the state
+                    # generation hardlinks only files named that way.
                     "flows": {
                         name: [
                             os.path.basename(str(arr.filename)),
                             arr.dtype.str,
                             list(arr.shape),
-                            list(entry.shapes[name]),
                         ]
                         for name, arr in entry.flows.items()
+                    },
+                    "shapes": {
+                        name: list(shape) for name, shape in entry.shapes.items()
                     },
                 }
                 for entry in self._motion_ring.values()
@@ -917,7 +921,8 @@ class NowcastStore:
                 int(info["timestamp"]), int(info["version"]), int(info["interval"]),
             )
             try:
-                for name, (basename, dtype_str, shape, full) in info["flows"].items():
+                for name, (basename, dtype_str, shape) in info["flows"].items():
+                    full = info["shapes"][name]
                     entry.flows[name] = np.memmap(
                         memmap_dir / basename,
                         dtype=np.dtype(dtype_str), mode="r",
