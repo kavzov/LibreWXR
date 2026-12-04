@@ -218,7 +218,7 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   same the nowcast extrapolates with (Farneback, 200 km/h clamp), not the
   palette motion tiles. Each nowcast cycle keeps its flows in a ring of the
   last `LIBREWXR_RADAR_MOTION_RING_SIZE` (12) cycles, reduced to
-  `LIBREWXR_RADAR_MOTION_RING_DIM` (500) px on the longest side as float16 memmaps
+  `LIBREWXR_RADAR_MOTION_RING_DIM` (256) px on the longest side as float16 memmaps
   in the nowcast directory, keyed by the newer frame and its content
   version. A tile maps the stored region flow into Web Mercator tile pixels
   (the full Jacobian of the region grid, so LAEA and transverse Mercator

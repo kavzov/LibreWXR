@@ -1520,11 +1520,11 @@ How many nowcast cycles of per-region optical flow the pipeline keeps for radar 
 
 ### `LIBREWXR_RADAR_MOTION_RING_DIM`
 
-Longest side, in pixels, of each region's flow in the motion ring (float16 memmaps in the nowcast directory). The flows are smooth fields; 500 px keeps about 25 km per pixel on USCOMP.
+Longest side, in pixels, of each region's flow in the motion ring (float16 memmaps in the nowcast directory). The flows are smooth fields: 256 px (about 48 km per pixel on USCOMP, 3 MB per ring entry over all regions) gave the same midpoint error on US convection as 500 and 1000 px.
 
 | | |
 |---|---|
-| **Default** | `500` |
+| **Default** | `256` |
 | **Type** | integer, 32–1000 |
 
 ### `LIBREWXR_ARROW_NWP_FLOW_RESOLUTION_DEG`
