@@ -35,7 +35,14 @@ difference.
         {"time": 1796377500, "frame": "1796377500-r2m202612040600g1c3", "period": "past"},
         {"time": 1796378700, "frame": "1796378700-n1796378100v1m202612040600g1c3",
          "period": "nowcast"}
-      ]
+      ],
+      "motion": {
+        "url_template": "/v2/radar/data/v1/motion/{frame0}/{frame1}/{z}/{x}/{y}.png",
+        "tile_size": 64, "unit_tile_size": 256,
+        "encoding": "int8-rg", "scale": 0.25, "bias": 128,
+        "minimum": -31.75, "maximum": 31.75,
+        "nodata": "alpha-zero", "components": ["dx", "dy"]
+      }
     }
   }
 }
@@ -51,6 +58,9 @@ difference.
   floor, already applied (anything below it is stored as dry).
 - `rrqpe_dbz_offset` is the display calibration already applied to satellite
   (RRQPE) pixels, for information only.
+- `motion` describes motion tiles (below); it is `null` when the pipeline
+  keeps no flows (`LIBREWXR_RADAR_MOTION_RING_SIZE=0`, or neither nowcast nor arrow
+  flows enabled).
 - The paths are relative to `host`, like the other `radar` paths.
 
 ## Frame tokens
@@ -184,6 +194,43 @@ the exact tables the palette tiles use, so a client that looks up `v` with
 hash of every table: editing a table changes the URL instead of serving new
 colours under an immutable old one. Take the URL from metadata.
 
+## Motion
+
+```http
+GET /v2/radar/data/v1/motion/{frame0}/{frame1}/{z}/{x}/{y}.png
+```
+
+How far each point of data tile `z/x/y` moves from `frame0` to `frame1`, so
+a client can advect both frames towards each other between them instead of
+cross-fading two copies of a moving cell. `frame0` and `frame1` are two
+neighbouring entries of `frames` (older first); z0–7 like data tiles.
+
+- **Layout.** `tile_size` (64) px square RGBA PNG over the ground of data
+  tile `z/x/y`, sampled at pixel centres. R is the eastward, G the
+  southward displacement in pixels of a `unit_tile_size` (256) px data tile
+  of the same zoom: `(byte − bias) × scale`, step 0.25 px, ±31.75 px (about
+  ±4,000 km at z0, ±31 km at z7). A longer vector is shortened along its
+  own direction, like `wind_uv`. A = 255 where the motion is known, A = 0
+  where a radar region has no flow for this pair (treat as unknown: fall
+  back to a cross-fade). Outside radar regions the model fill does not
+  move: zero, A = 255.
+- **Source.** The vectors are the pipeline's per-region optical flows, the
+  same the nowcast extrapolates with (Farneback, 200 km/h clamp), not the
+  palette motion tiles. Each nowcast cycle keeps its flows in a ring of the
+  last `LIBREWXR_RADAR_MOTION_RING_SIZE` (12) cycles, reduced to
+  `LIBREWXR_RADAR_MOTION_RING_DIM` (500) px on the longest side as float16 memmaps
+  in the nowcast directory, keyed by the newer frame and its content
+  version. A tile maps the stored region flow into Web Mercator tile pixels
+  (the full Jacobian of the region grid, so LAEA and transverse Mercator
+  regions turn correctly); no optical flow runs per request.
+- **Which flow.** A past pair takes the flow recorded when `frame1` was the
+  newest observation, scaled by the regions' observation times (a repeated
+  scan moves by zero). A pair ending in a nowcast frame takes the flow its
+  anchor was extrapolated with, scaled by the step.
+- **Immutability.** The ring never rewrites an entry for the same frame
+  content; a merge into a frame changes its token and its entry together.
+  Responses are immutable like data tiles.
+
 ## Cache and errors
 
 | Response | Status | `Cache-Control` |
@@ -192,6 +239,8 @@ colours under an immutable old one. Take the URL from metadata.
 | Malformed token, a time that was never a frame inside the window, z above `max_zoom`, x/y out of range, unknown scheme, malformed revision | 404 | `no-store` |
 | Token replaced by newer content, frame left the window, old palette revision | 410 | `no-store` |
 | Token newer than this worker, frame being replaced, no frames loaded, render failure | 503, `Retry-After: 5` where retrying helps | `no-store` |
+| Motion: frames not neighbours, pair older than the ring, motion disabled | 404 | `no-store` |
+| Motion: the pipeline has not recorded this pair's flow yet | 503, `Retry-After: 5` | `no-store` |
 
 Data tiles carry `X-Frame-Timestamp` like palette tiles.
 
@@ -235,6 +284,10 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
   single-process mode does not.
 - The cache key of a data tile contains its token, so stale entries are
   never served; they age out of the tile cache's LRU.
+- The motion ring ships with the pipeline: renderers of this version serve
+  motion tiles only for pairs the pipeline has recorded (503 until then,
+  404 for pairs older than the ring). Ring files go with the nowcast
+  directory's orphan pruning after each snapshot.
 - `RADAR_DATA_FORMAT_VERSION` is also the `v1` path segment. Bump it on any
   change to the byte layout, flags, token grammar or geometry inputs.
 

@@ -29,6 +29,7 @@ from librewxr.api.models import (
     RadarData,
     RadarAnimationData,
     RadarDataFrame,
+    RadarDataMotion,
     RadarDataTiles,
     RadarDataValue,
     RadarMotionData,
@@ -118,6 +119,12 @@ from librewxr.tiles.radar_data import (
     radar_provenance,
     render_radar_data_tile,
     render_radar_palette,
+)
+from librewxr.tiles.radar_motion import (
+    MOTION_CODEC,
+    MOTION_TILE_SIZE,
+    RegionMotion,
+    render_radar_motion_tile,
 )
 from librewxr.tiles.request_tracker import RENDER_STAGE_NAMES, TileRequestTracker
 from librewxr.tiles.render_queue import BoundedRenderQueue
@@ -1687,6 +1694,25 @@ async def _radar_data_tiles() -> RadarDataTiles:
         flags=dict(RADAR_DATA_FLAGS),
         rrqpe_dbz_offset=settings.rrqpe_dbz_offset,
         frames=[frames[ts] for ts in sorted(frames)],
+        motion=_radar_data_motion(),
+    )
+
+
+def _radar_data_motion() -> RadarDataMotion | None:
+    """Motion tile metadata while the pipeline keeps a flow ring."""
+
+    if nowcast_store is None or settings.radar_motion_ring_size <= 0:
+        return None
+    if not (settings.nowcast_enabled or settings.arrow_flow_enabled):
+        return None
+    return RadarDataMotion(
+        url_template=f"{_RADAR_DATA_PREFIX}/motion/{{frame0}}/{{frame1}}/{{z}}/{{x}}/{{y}}.png",
+        tile_size=MOTION_TILE_SIZE,
+        unit_tile_size=RADAR_DATA_TILE_SIZE,
+        scale=MOTION_CODEC.scale,
+        bias=MOTION_CODEC.bias,
+        minimum=-MOTION_CODEC.limit,
+        maximum=MOTION_CODEC.limit,
     )
 
 
@@ -1834,6 +1860,139 @@ async def radar_data_palette(request: Request, revision: str, scheme: str) -> Re
         request=request,
         body=body,
         etag=compute_etag(body),
+        content_type="image/png",
+        max_age=_WEATHER_TILE_MAX_AGE,
+        extra_headers={"Cache-Control": _WEATHER_DATA_IMMUTABLE},
+    )
+
+
+async def _radar_motion_regions(
+    frame0: str, frame1: str, z: int, x: int, y: int,
+) -> list:
+    """Regions of a motion tile with their flows (see ``motion_vectors``).
+
+    The pair must be neighbours in this worker's frame list. A past pair
+    takes the ring entry of its newer frame, scaled by the observation
+    times when both frames carry them (a repeated scan does not move); a
+    pair ending in a nowcast frame takes the flow the nowcast was
+    extrapolated with. A ring without the pair -> 404 when it is older than
+    the ring, 503 while the pipeline has not recorded it yet.
+    """
+
+    t0, period0 = await _radar_data_resolve(frame0)
+    t1, period1 = await _radar_data_resolve(frame1)
+    times = sorted(await _radar_data_frames())
+    index = times.index(t0)
+    if index + 1 >= len(times) or times[index + 1] != t1:
+        raise _WeatherDataError(404, f"Radar frames {t0} and {t1} are not neighbours")
+    token1 = parse_frame_token(frame1)
+    if period1 == "past":
+        key, version = t1, token1.order[0]
+    else:
+        # Nowcast tokens name their anchor: the flow they were extrapolated with.
+        key, version = token1.order[0], token1.order[1]
+    entry = nowcast_store.motion_entry(key) if nowcast_store is not None else None
+    if entry is not None and entry.version != version:
+        # The ring holds the flow of other content of this frame; the
+        # token is valid (resolved above), so the pipeline is catching up.
+        raise _WeatherDataError(
+            503, f"Radar motion for frame {t1} is not recorded yet",
+            _RADAR_DATA_RETRY_AFTER_SECONDS,
+        )
+    if entry is None:
+        ring = nowcast_store.motion_timestamps() if nowcast_store is not None else []
+        if not ring or key > ring[-1]:
+            raise _WeatherDataError(
+                503, f"Radar motion for frame {t1} is not recorded yet",
+                _RADAR_DATA_RETRY_AFTER_SECONDS,
+            )
+        raise _WeatherDataError(404, f"No radar motion for frames {t0}-{t1}")
+
+    source1, _ = await _radar_data_source(t1, period1)
+    source0 = None
+    if period0 == "past" and period1 == "past":
+        source0, _ = await _radar_data_source(t0, period0)
+    regions = []
+    for region in overlapping_regions(z, x, y, enabled_regions):
+        if region.name not in source1.regions:
+            continue
+        flow = entry.flows.get(region.name)
+        if flow is None:
+            regions.append((region, None))
+            continue
+        seconds = t1 - t0
+        if source0 is not None:
+            observed0 = source0.observation_time(region.name)
+            observed1 = source1.observation_time(region.name)
+            if observed0 is not None and observed1 is not None:
+                seconds = max(0, observed1 - observed0)
+        regions.append((region, RegionMotion(
+            flow=flow, shape=entry.shapes[region.name],
+            factor=seconds / entry.interval if entry.interval > 0 else 0.0,
+        )))
+    return regions
+
+
+@router.get(
+    _RADAR_DATA_PREFIX + "/motion/{frame0}/{frame1}/{z}/{x}/{y}.png",
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def radar_data_motion_tile(
+    request: Request,
+    frame0: str,
+    frame1: str,
+    z: int = Path(ge=0),
+    x: int = Path(ge=0),
+    y: int = Path(ge=0),
+) -> Response:
+    """Displacement between two neighbouring radar data frames."""
+
+    try:
+        if _radar_data_motion() is None:
+            raise _WeatherDataError(404, "Radar motion tiles are disabled")
+        if z > RADAR_DATA_MAX_ZOOM:
+            raise _WeatherDataError(
+                404,
+                f"Zoom {z} exceeds radar data max zoom {RADAR_DATA_MAX_ZOOM}; "
+                "overzoom the parent tile",
+            )
+        if x >= 2**z or y >= 2**z:
+            raise _WeatherDataError(404, "Tile coordinates out of range")
+    except _WeatherDataError as exc:
+        return exc.response()
+
+    cache_key = ("radar-motion", RADAR_DATA_FORMAT_VERSION, frame0, frame1, z, x, y)
+    cached = tile_cache.get(cache_key) if tile_cache is not None else None
+    if isinstance(cached, CachedRender):
+        rendered = cached
+    else:
+        async def _render_once() -> CachedRender:
+            regions = await _radar_motion_regions(frame0, frame1, z, x, y)
+
+            def _encode() -> CachedRender:
+                data = render_radar_motion_tile(regions, z, x, y)
+                return CachedRender(data, compute_etag(data))
+
+            if present_executor is not None:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(present_executor, _encode)
+            else:
+                result = await asyncio.to_thread(_encode)
+            if tile_cache is not None:
+                tile_cache.put(cache_key, result)
+            return result
+
+        try:
+            rendered = await _weather_tile_singleflight(cache_key, _render_once)
+        except _WeatherDataError as exc:
+            return exc.response()
+        except Exception as exc:
+            logger.exception("Radar motion render failed: %s", exc)
+            return _WeatherDataError(503, "Radar motion rendering failed").response()
+    return conditional_response(
+        request=request,
+        body=rendered.data,
+        etag=rendered.etag,
         content_type="image/png",
         max_age=_WEATHER_TILE_MAX_AGE,
         extra_headers={"Cache-Control": _WEATHER_DATA_IMMUTABLE},

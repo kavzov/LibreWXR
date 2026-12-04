@@ -268,6 +268,37 @@ class NowcastFrame:
     period: str = "forecast"
 
 
+@dataclass
+class MotionRingEntry:
+    """Per-region radar flows of one frame pair, kept for motion tiles.
+
+    ``timestamp`` is the newer frame of the pair (the cycle's newest
+    observation) and ``version`` its FrameStore content version.  Flows are
+    float16, reduced to ``settings.radar_motion_ring_dim`` px on the longest
+    side, in full-resolution region pixels per ``interval`` seconds;
+    ``shapes`` holds each region's full grid shape for the coordinate map.
+    """
+    timestamp: int
+    version: int
+    interval: int
+    flows: dict[str, np.ndarray] = field(default_factory=dict)
+    shapes: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+def _ring_flow(flow: np.ndarray, max_dim: int) -> np.ndarray:
+    """Reduce a stored flow for the motion ring (values keep their units)."""
+    fh, fw = flow.shape[:2]
+    scale = min(max_dim / max(fh, fw), 1.0)
+    data = np.asarray(flow, dtype=np.float32)
+    if scale < 1.0:
+        data = cv2.resize(
+            data,
+            (max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return data.astype(np.float16)
+
+
 class NowcastStore:
     """Lightweight store for nowcast frames.
 
@@ -301,6 +332,9 @@ class NowcastStore:
         # content in immutable radar data URLs; None until the first
         # generation (or from a snapshot written before it existed).
         self._anchor: tuple[int, int] | None = None
+        # Past per-region flows by the newer frame of their pair, for the
+        # radar data motion tiles (newest ``radar_motion_ring_size``).
+        self._motion_ring: dict[int, MotionRingEntry] = {}
         self._lock = asyncio.Lock()
         if cache_dir is not None:
             self._memmap_dir = Path(cache_dir) / "nowcast"
@@ -392,13 +426,20 @@ class NowcastStore:
             )
             if self._nwp_flow is not None:
                 live.add(Path(str(self._nwp_flow.filename)).name)
+            live.update(
+                Path(str(arr.filename)).name
+                for entry in self._motion_ring.values()
+                for arr in entry.flows.values()
+            )
 
             def remove() -> tuple[int, int]:
                 count = size = 0
                 for path in self._memmap_dir.iterdir():
                     if not path.is_file() or path.suffix != ".dat":
                         continue
-                    if not path.name.startswith(("frame_", "animation_", "flow_")) \
+                    if not path.name.startswith(
+                        ("frame_", "animation_", "flow_", "motion_")
+                    ) \
                             and path.name != "nwp_flow.dat":
                         continue
                     if path.name in live:
@@ -552,6 +593,61 @@ class NowcastStore:
         async with self._lock:
             return dict(self._flows)
 
+    async def record_motion(
+        self,
+        timestamp: int,
+        version: int,
+        interval: int,
+        flows: dict[str, np.ndarray],
+        shapes: dict[str, tuple[int, int]],
+    ) -> bool:
+        """Keep this cycle's flows in the motion ring.
+
+        A motion tile names both frame tokens, so its bytes must not change
+        while they stay valid: an entry for the same frame content is kept
+        as it is.  New content of the same frame (a merge into the newest
+        observation) replaces the entry; its tokens change with it.  Files
+        of dropped entries go with ``prune_orphan_files`` once render
+        workers have the new snapshot.  Returns whether the ring changed.
+        """
+        size = settings.radar_motion_ring_size
+        if size <= 0:
+            return False
+        timestamp, version = int(timestamp), int(version)
+        async with self._lock:
+            current = self._motion_ring.get(timestamp)
+            if current is not None and current.version == version:
+                return False
+            max_dim = settings.radar_motion_ring_dim
+
+            def write() -> MotionRingEntry:
+                entry = MotionRingEntry(timestamp, version, int(interval))
+                for name, flow in flows.items():
+                    shape = shapes.get(name)
+                    if shape is None:
+                        continue
+                    entry.flows[name] = self._to_memmap(
+                        f"motion_{timestamp}_v{version}_{name}",
+                        _ring_flow(flow, max_dim),
+                    )
+                    entry.shapes[name] = (int(shape[0]), int(shape[1]))
+                return entry
+
+            entry = await asyncio.to_thread(write)
+            ring = dict(self._motion_ring)
+            ring[timestamp] = entry
+            for old in sorted(ring)[:-size]:
+                del ring[old]
+            self._motion_ring = ring
+            return True
+
+    def motion_entry(self, timestamp: int) -> MotionRingEntry | None:
+        """Ring entry whose newer frame is ``timestamp``, or None."""
+        return self._motion_ring.get(int(timestamp))
+
+    def motion_timestamps(self) -> list[int]:
+        return sorted(self._motion_ring)
+
     async def replace_nwp_flow(self, flow: np.ndarray | None) -> None:
         """Update the single composite NWP optical-flow raster (or clear it).
 
@@ -605,6 +701,9 @@ class NowcastStore:
             total += arr.nbytes
         if self._nwp_flow is not None:
             total += int(self._nwp_flow.nbytes)
+        for entry in self._motion_ring.values():
+            for arr in entry.flows.values():
+                total += int(arr.nbytes)
         return total
 
     def clear(self) -> None:
@@ -613,6 +712,7 @@ class NowcastStore:
         self._flows.clear()
         self._nwp_flow = None
         self._anchor = None
+        self._motion_ring = {}
 
     def __getstate__(self) -> dict | None:
         """Serialize state for cross-process reload (multi-worker mode).
@@ -627,7 +727,10 @@ class NowcastStore:
         configurations correct: a store with flows but no frames is a
         valid, dumpable state.
         """
-        if not self._frames and not self._flows and self._nwp_flow is None:
+        if (
+            not self._frames and not self._flows and self._nwp_flow is None
+            and not self._motion_ring
+        ):
             return None
         frames_state: list[dict] = []
         for ts, frame in self._frames.items():
@@ -681,6 +784,23 @@ class NowcastStore:
             "nwp_flow": nwp_flow_state,
             "flow_version": self._flow_version,
             "anchor": list(self._anchor) if self._anchor is not None else None,
+            "motion_ring": [
+                {
+                    "timestamp": entry.timestamp,
+                    "version": entry.version,
+                    "interval": entry.interval,
+                    "flows": {
+                        name: [
+                            os.path.basename(str(arr.filename)),
+                            arr.dtype.str,
+                            list(arr.shape),
+                            list(entry.shapes[name]),
+                        ]
+                        for name, arr in entry.flows.items()
+                    },
+                }
+                for entry in self._motion_ring.values()
+            ],
         }
 
     def __setstate__(self, state: dict) -> None:
@@ -709,9 +829,11 @@ class NowcastStore:
             not state.get("frames")
             and not state.get("flows")
             and state.get("nwp_flow") is None
+            and not state.get("motion_ring")
         )
         holding_content = (
             bool(self._frames) or bool(self._flows) or self._nwp_flow is not None
+            or bool(self._motion_ring)
         )
         if incoming_empty and holding_content:
             return
@@ -789,7 +911,28 @@ class NowcastStore:
                 # radar coverage simply doesn't render until the next cycle.
                 new_nwp_flow = None
 
+        new_ring: dict[int, MotionRingEntry] = {}
+        for info in state.get("motion_ring") or []:
+            entry = MotionRingEntry(
+                int(info["timestamp"]), int(info["version"]), int(info["interval"]),
+            )
+            try:
+                for name, (basename, dtype_str, shape, full) in info["flows"].items():
+                    entry.flows[name] = np.memmap(
+                        memmap_dir / basename,
+                        dtype=np.dtype(dtype_str), mode="r",
+                        shape=tuple(shape),
+                    )
+                    entry.shapes[name] = (int(full[0]), int(full[1]))
+            except FileNotFoundError:
+                # Stale ring file: drop the whole pair rather than serve a
+                # motion tile that differs from another worker's.
+                logger.debug("Nowcast: skipping stale motion pair %d", entry.timestamp)
+                continue
+            new_ring[entry.timestamp] = entry
+
         self._memmap_dir = memmap_dir
+        self._motion_ring = new_ring
         self._frames = new_frames
         self._animation_frames = new_animation_frames
         self._flows = new_flows
@@ -974,6 +1117,19 @@ class NowcastGenerator:
             # The flows swap is unconditional — the arrow overlay depends on
             # it in both the nowcast-on and arrow-flow-only paths.
             await self._nowcast_store.replace_flows(flows)
+            # Motion tiles of radar data clients advect frame pairs along
+            # these flows; keep them per pair once their frames are past.
+            frame_version = getattr(self._store, "frame_version", None)
+            await self._nowcast_store.record_motion(
+                latest_ts,
+                (frame_version(latest_ts) if frame_version is not None else None) or 0,
+                interval,
+                flows,
+                {
+                    name: latest_frame.regions[name].shape[:2]
+                    for name in flows if name in latest_frame.regions
+                },
+            )
 
             # The NWP flow is only needed by the arrow overlay.
             if settings.arrow_flow_enabled and self._nwp_chain is not None:
