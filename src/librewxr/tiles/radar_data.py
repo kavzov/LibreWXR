@@ -165,6 +165,39 @@ def chain_model_token(sources) -> str:
     return f"m{max(runs)}h{digest}"
 
 
+_IFS_TOKEN_RE = re.compile(r"^m(?P<ref>\d{12})g(?P<grid>\d+)c(?P<content>\d+)$")
+
+
+class _PinnedIFSVersion:
+    """Chain member standing for a pinned IFS copy, known by its token."""
+
+    def __init__(self, token: str):
+        match = _IFS_TOKEN_RE.match(token)
+        self.model_version = None
+        if match is not None:
+            ref = match["ref"]
+            self.model_version = (
+                f"{ref[:4]}-{ref[4:6]}-{ref[6:8]}T{ref[8:10]}:{ref[10:12]}:00+00:00"
+                f":g{int(match['grid'])}:c{int(match['content'])}"
+            )
+
+
+def past_model_token(ifs_token: str, other_sources=()) -> str:
+    """Model part of a past token.
+
+    ``ifs_token`` is the IFS fill of the frame: its pinned copy
+    (``RadarFrame.model.token``) or, for a frame not pinned yet, the live
+    IFS. With IFS alone in the NWP chain that is the whole model part.
+    Regional models (``other_sources``) are not pinned: they join the token
+    with their live versions, as in ``chain_model_token``.
+    """
+
+    others = list(other_sources or ())
+    if not others:
+        return ifs_token
+    return chain_model_token([_PinnedIFSVersion(ifs_token), *others])
+
+
 def past_frame_token(timestamp: int, frame_version: int, model: str) -> str:
     return f"{timestamp}-r{int(frame_version)}{model}"
 

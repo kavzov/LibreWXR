@@ -1646,6 +1646,56 @@ class ECMWFGrid:
     def has_data_at(self, timestamp: int) -> bool:
         return self._nearest_timestamp(timestamp) is not None
 
+    def pin_precipitation(
+        self, timestamp: int,
+    ) -> tuple[str, int, np.ndarray, np.ndarray | None] | None:
+        """Copy the precipitation and snow mask a radar frame would sample.
+
+        Returns ``(model_version, source_time, precip, snow)`` for the
+        precipitation timestep nearest ``timestamp`` -- the one ``sample``,
+        ``sample_tile`` and ``get_snow_mask`` use -- as owned copies, or
+        ``None`` without data.  Used to pin the model fill of past radar
+        frames (``librewxr.data.pinned_model``).  The copy is retried when a
+        model publication lands while it is being taken.
+        """
+        for _attempt in range(16):
+            version = self.model_version
+            frames = self._timesteps
+            source_time = self._nearest_from(self._precip_timestamps(frames), timestamp)
+            if source_time is None:
+                return None
+            frame = frames[source_time]
+            precip = np.array(frame.field(WeatherField.PRECIPITATION), dtype=np.uint8)
+            snow = (
+                None if frame.snow_mask is None
+                else np.array(frame.snow_mask, dtype=bool)
+            )
+            if frames is self._timesteps and version == self.model_version:
+                return version, int(source_time), precip, snow
+            time.sleep(0.001)
+        return None
+
+    def pinned_view(
+        self, source_time: int, precip: np.ndarray, snow: np.ndarray | None,
+    ) -> "ECMWFGrid":
+        """This grid with only a pinned precipitation timestep.
+
+        Shares everything else (sampling geometry, plans, configuration)
+        with ``self``; ``sample``, ``sample_tile``, ``get_snow_mask`` and
+        ``has_data_at`` of the view answer from the pinned copy.  Built
+        without ``copy.copy``, which would round-trip ``__getstate__``.
+        """
+        if precip.shape != (GRID_HEIGHT, GRID_WIDTH):
+            raise ValueError(f"pinned precipitation shape {precip.shape}")
+        view = object.__new__(type(self))
+        view.__dict__.update(self.__dict__)
+        frames = _WeatherFrameDict()
+        frames[int(source_time)] = WeatherFrame(
+            int(source_time), {WeatherField.PRECIPITATION: precip}, snow,
+        )
+        view._timesteps = frames
+        return view
+
     def has_field_at(
         self,
         field: WeatherField,

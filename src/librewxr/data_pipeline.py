@@ -54,6 +54,7 @@ from librewxr.data.nowcast import NowcastGenerator, NowcastStore
 from librewxr.data.storm_cells import StormCellGenerator, StormCellStore
 from librewxr.data.nwp_source import NWPChain
 from librewxr.data.pagecache import prime_coord_store, prime_fresh_memmaps
+from librewxr.data.pinned_model import attach_ifs_pinner
 from librewxr.data.precip_mask import PrecipMaskStore
 from librewxr.data.radar_cache import RadarFrameCache
 from librewxr.data.regions import REGIONS
@@ -214,6 +215,11 @@ async def run_pipeline() -> None:
     nwp_grids_by_slug = {nwp_grid_slug(c): c.instance for c in nwp_contribs}
     nwp_chain = NWPChain([c.instance for c in nwp_contribs])
     logger.info("NWP chain: [%s]", ", ".join(s.name for s in nwp_chain.sources))
+    # Past radar data tiles are filled from IFS precipitation pinned to each
+    # frame when it is first built (docs/radar-data-tiles.md); the pins are
+    # taken just before each state snapshot, in on_cycle_complete.
+    if attach_ifs_pinner(store, nwp_chain.sources):
+        logger.info("Radar frames pin the IFS fill (radar data tiles)")
 
     # GMGSI satellite sources — one contribution per enabled channel.
     # collect_satellite_contributions short-circuits to [] when
@@ -342,6 +348,14 @@ async def run_pipeline() -> None:
     }
 
     async def on_cycle_complete() -> None:
+        # Pin before the snapshot, so every published frame carries its fill
+        # (a frame is pinned once; frames restored at startup reopen theirs).
+        try:
+            pinned = await store.pin_missing_models()
+            if pinned:
+                logger.info("Pinned the IFS fill to %d radar frame(s)", pinned)
+        except Exception:
+            logger.exception("Failed to pin the IFS fill to radar frames")
         try:
             await precip_mask_store.build(stores, nwp_chain, settings)
         except Exception:

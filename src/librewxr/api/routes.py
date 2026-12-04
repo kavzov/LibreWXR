@@ -60,6 +60,7 @@ from librewxr.data.alerts_store import ensure_valid_polygon
 from librewxr.data.pagecache import coord_pagecache_prime_stats
 from librewxr.data.point_nowcast import build_point_nowcast
 from librewxr.data.lightning_store import LightningStore
+from librewxr.data.nwp_source import NWPChain
 from librewxr.data.store import FrameStore
 from librewxr.data.weather_fields import WeatherField, field_spec
 from librewxr.data.worker_pulse import (
@@ -112,6 +113,7 @@ from librewxr.tiles.radar_data import (
     nowcast_frame_token,
     parse_frame_token,
     past_frame_token,
+    past_model_token,
     radar_palette_revision,
     radar_provenance,
     render_radar_data_tile,
@@ -1592,15 +1594,24 @@ async def _radar_data_frames() -> dict[int, RadarDataFrame]:
         return {}
     timestamps = sorted(await frame_store.get_timestamps())
     versions = await frame_store.get_frame_versions()
-    model = model_token(_weather_model_version())
-    frames = {
-        ts: RadarDataFrame(
+    # Pins count only where this worker can draw from them (IFS in the
+    # chain); otherwise token and tile would name different models.
+    get_models = getattr(frame_store, "get_frame_models", None)
+    pins = await get_models() if get_models is not None and _ifs_pinnable() else {}
+    live_ifs = model_token(_weather_model_version())
+    # Past frames keep the IFS fill pinned when they were first built, so
+    # an IFS update leaves their tokens alone; regional models are not
+    # pinned and join the token live (docs/radar-data-tiles.md).
+    regional = _unpinned_nwp_sources()
+    frames = {}
+    for ts in timestamps:
+        pin = pins.get(ts)
+        model = past_model_token(pin.token if pin is not None else live_ifs, regional)
+        frames[ts] = RadarDataFrame(
             time=ts,
             frame=past_frame_token(ts, versions.get(ts, 0), model),
             period="past",
         )
-        for ts in timestamps
-    }
     anchor = getattr(nowcast_store, "anchor", None) if nowcast_store is not None else None
     if anchor is not None:
         latest_past = timestamps[-1] if timestamps else None
@@ -1615,6 +1626,46 @@ async def _radar_data_frames() -> dict[int, RadarDataFrame]:
                 period="nowcast",
             )
     return frames
+
+
+def _unpinned_nwp_sources() -> list:
+    """NWP chain members other than IFS (none in production today)."""
+
+    return [
+        source for source in (getattr(nwp_chain, "sources", None) or ())
+        if source is not ecmwf_grid
+    ]
+
+
+def _ifs_pinnable() -> bool:
+    return (
+        ecmwf_grid is not None
+        and hasattr(ecmwf_grid, "pinned_view")
+        and any(source is ecmwf_grid for source in (getattr(nwp_chain, "sources", None) or ()))
+    )
+
+
+def _pinned_nwp_chain(frame):
+    """The NWP chain with IFS replaced by the frame's pinned copy, or None.
+
+    None when the frame has no pin (it renders from the live chain, and
+    its token names the live IFS). Regional members stay live.
+    """
+
+    pin = getattr(frame, "model", None)
+    if pin is None or not _ifs_pinnable():
+        return None
+    sources = list(nwp_chain.sources)
+    try:
+        view = ecmwf_grid.pinned_view(pin.source_time, pin.precip, pin.snow)
+    except ValueError as exc:
+        # Only after an IFS grid change: the token names the pin, so the
+        # live model must not be drawn under it. The frame ages out.
+        logger.warning("Radar frame %s: pinned IFS copy unusable: %s", frame.timestamp, exc)
+        raise _WeatherDataError(
+            503, f"Radar frame {frame.timestamp}: pinned model does not fit the grid",
+        ) from exc
+    return NWPChain([view if source is ecmwf_grid else source for source in sources])
 
 
 async def _radar_data_tiles() -> RadarDataTiles:
@@ -1699,21 +1750,32 @@ async def _radar_data_source(timestamp: int, period: str):
     return frame, blend
 
 
-async def _radar_data_geometry(timestamp: int, frame, nowcast_blend, z: int, x: int, y: int):
+async def _radar_data_geometry(
+    timestamp: int, frame, nowcast_blend, z: int, x: int, y: int,
+    pinned_chain=None,
+):
     """256 px smooth+snow geometry, shared with ``.../256/z/x/y/c/1_1`` tiles.
 
     Same cache key and the same singleflight map as ``radar_tile``, so a
     data tile and a palette tile of one frame never compute it twice. The
     flight result keeps ``radar_tile``'s ``(geometry, ns, timings)`` shape.
+
+    A past frame with a pinned IFS copy (``pinned_chain``) is not shared:
+    its geometry is keyed by the pin and skips the precipitation mask,
+    which describes the live model.
     """
 
     size = RADAR_DATA_TILE_SIZE
+    chain, mask = nwp_chain, precip_mask
     geom_key = (timestamp, z, x, y, size, True, True)
+    if pinned_chain is not None:
+        chain, mask = pinned_chain, None
+        geom_key += ("ifs-pin", frame.model.token, frame.model.source_time)
     geom = tile_cache.get(geom_key) if tile_cache is not None else None
     if geom is not None:
         return geom
     label = transparent_fast_path_label(
-        frame.regions, z, x, y, enabled_regions, nwp_chain, precip_mask,
+        frame.regions, z, x, y, enabled_regions, chain, mask,
         timestamp, nowcast_blend,
     )
     if label is not None:
@@ -1732,11 +1794,11 @@ async def _radar_data_geometry(timestamp: int, frame, nowcast_blend, z: int, x: 
                 tile_size=size,
                 smooth=True,
                 snow=True,
-                nwp_chain=nwp_chain,
+                nwp_chain=chain,
                 enabled_regions=enabled_regions,
                 frame_timestamp=timestamp,
                 nowcast_blend=nowcast_blend,
-                precip_mask=precip_mask,
+                precip_mask=mask,
             )
 
         if render_queue is not None:
@@ -1812,8 +1874,12 @@ async def radar_data_tile(
         async def _render_once() -> CachedRender:
             source, blend = await _radar_data_source(timestamp, period)
             nowcast_blend = blend if period == "nowcast" else None
-            geom = await _radar_data_geometry(timestamp, source, nowcast_blend, z, x, y)
-            has_nwp = nwp_chain is not None and nwp_chain.has_data()
+            pinned_chain = _pinned_nwp_chain(source) if period == "past" else None
+            geom = await _radar_data_geometry(
+                timestamp, source, nowcast_blend, z, x, y, pinned_chain,
+            )
+            chain = pinned_chain if pinned_chain is not None else nwp_chain
+            has_nwp = chain is not None and chain.has_data()
             names = tuple(
                 region.name
                 for region in overlapping_regions(z, x, y, enabled_regions)

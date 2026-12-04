@@ -70,10 +70,15 @@ m{chain} = m0 | m{YYYYMMDDHHMM}h{digest}
   blend and its snow decision may sample any of them: the newest run of any
   source (`YYYYMMDDHHMM`, UTC) and an 8-hex digest of every source's version
   (IFS `model_version`; a regional grid's newest run and frame count).
-- `m{model}` of past frames is, for now, the IFS model version
-  (`ECMWFGrid.model_version`: run, grid version, content version). It is
-  being replaced so that past tokens never change after a frame is first
-  built (see "Owner decisions").
+- `m{model}` of a past frame is the IFS version **pinned to that frame**
+  when it was first built (`ECMWFGrid.model_version`: run, grid version,
+  content version; see "Pinned model fill"). An IFS update does not change
+  it. A frame not pinned yet (no IFS loaded, or a pipeline older than the
+  renderer) carries the live IFS version until it is pinned.
+- If regional models join the NWP chain, they are not pinned: the past
+  model part then takes the `m{chain}` form over the pinned IFS version
+  plus the live regional versions, so a regional update changes past
+  tokens. Production runs IFS alone.
 - `m0` means no model is loaded.
 
 The parts are ordered. When a request does not match the worker's current
@@ -130,6 +135,39 @@ would blend codes across the dry/wet edge and across flags.
 When no model is loaded, pixels outside radar coverage are no data (A = 0);
 with a model they are data (dry or wet).
 
+### Pinned model fill
+
+The model fill of a past frame (model pixels, and the rain/snow decision
+everywhere) comes from an IFS copy taken when the frame was first built,
+not from the IFS run loaded now:
+
+- Just before each state snapshot, the pipeline copies, for every frame
+  that has none yet, the IFS precipitation field and snow mask of the
+  timestep nearest the frame (the one the renderer would sample) into
+  `{ts}_ifspin_{model}_{source_time}_precip.dat` (uint8) and `..._snow.dat`
+  (bool) next to the frame's region files: 2 × 6.5 MB per frame, about
+  195 MB for 12 + 3 grace frames. The files are written once and removed
+  with the frame by the existing sweeps (they share the `{ts}_` prefix).
+- The frame's state entry names the copy (`model`: token, source time and
+  both memmap descriptors), so render workers open it read-only and the
+  state generations hardlink it like the region files.
+- A restarted pipeline reopens the copies on disk for the frames it
+  restores instead of taking new ones.
+- Data tiles of a pinned frame sample an `ECMWFGrid` view holding only
+  that copy; their geometry is cached under the pin and skips the
+  precipitation mask (which describes the live model). It is therefore not
+  shared with the palette tiles of the frame.
+- Nowcast frames are not pinned: `m{chain}` already names every model they
+  sample.
+
+Two consequences, accepted by the owner:
+
+- **Data and palette tiles of one past frame can differ after an IFS
+  update.** Palette tiles keep sampling the live IFS (they are re-rendered
+  on a model update, as before); data tiles keep the copy.
+- **Regional models enter past tokens unpinned** if they are enabled
+  later (see "Frame tokens"): only IFS is copied.
+
 Uniformly dry tiles and tiles with no data at all are fixed byte strings;
 both are a few hundred bytes.
 
@@ -184,10 +222,17 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
 
 ## Deployment notes
 
-- Renderers serve past frames as soon as they run this version. Nowcast
-  frames appear only after the pipeline also runs it: the pipeline records
-  which observation a nowcast was extrapolated from (`NowcastStore.anchor`),
-  and a renderer without that anchor lists no nowcast data frames.
+- Pipeline and renderers ship in one rollout (decision 5). Renderers serve
+  past frames as soon as they run this version. Nowcast frames and pinned
+  past frames appear only after the pipeline also runs it: the pipeline
+  records which observation a nowcast was extrapolated from
+  (`NowcastStore.anchor`) and writes the IFS copies. Without the pipeline,
+  renderers list no nowcast data frames, and past frames carry the live
+  IFS version (an IFS update then changes their tokens).
+- The first snapshot after the pipeline starts writes the IFS copies of
+  every retained frame at once (about 195 MB); later cycles write one or
+  two frames. Only the pipeline (`librewxr.data_pipeline`) pins; the legacy
+  single-process mode does not.
 - The cache key of a data tile contains its token, so stale entries are
   never served; they age out of the tile cache's LRU.
 - `RADAR_DATA_FORMAT_VERSION` is also the `v1` path segment. Bump it on any
@@ -195,12 +240,15 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
 
 ## Owner decisions (2026-12-04)
 
-1. **Past frames never change token after they are first built.** The
-   model fill is pinned to the frame at first build; the past token is the
-   radar frame version plus the version of the fill model(s) actually used.
-   An IFS (or regional) update does not re-download the timeline. *Open:*
-   which implementation (pinned IFS snapshot per frame, or no model fill in
-   past frames) — awaiting the owner's choice after the measured trade-off.
+1. **Past frames keep their token after they are first built.** Chosen
+   implementation (option 1', "pin IFS"): the pipeline copies the IFS
+   precipitation and snow mask of the nearest timestep into each new
+   frame, data tiles of past frames are drawn from that copy, and the past
+   token is `{ts}-r{frame_version}m{IFS run of the copy}`. Implemented; see
+   "Pinned model fill" for the two accepted consequences (data and palette
+   tiles of a past frame can differ after an IFS update; regional models
+   would join past tokens unpinned). Ships in the same pipeline+renderers
+   rollout as nowcast data frames.
 2. **Nowcast tokens carry the versions of every model that fills them**
    (`m{chain}` above). Implemented.
 3. **The palette URL keeps its revision segment**,

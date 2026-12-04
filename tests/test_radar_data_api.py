@@ -347,19 +347,20 @@ class _Regional:
 def test_nowcast_tokens_follow_every_chain_model(radar_api, nowcast, monkeypatch):
     ts, client = radar_api["ts"], radar_api["client"]
     hrrr = _Regional("2026-12-04T10:00:00+00:00", 18)
-    monkeypatch.setattr(
-        routes, "nwp_chain",
-        _ChainWithSources(_StubModelGrid("2026-12-04T00:00:00Z:g1:c7"), hrrr),
-    )
+    ifs = _StubModelGrid("2026-12-04T00:00:00+00:00:g1:c7")
+    monkeypatch.setattr(routes, "ecmwf_grid", ifs)
+    monkeypatch.setattr(routes, "nwp_chain", _ChainWithSources(ifs, hrrr))
     first = _metadata(radar_api)["data"]["frames"][-1]["frame"]
     assert first.startswith(f"{ts + 600}-n{ts}v1m202612041000h")
     assert client.get(_tile_url(first, *WET)).status_code == 200
     past = _metadata(radar_api)["data"]["frames"][0]["frame"]
+    # Regional models are not pinned: they enter past tokens live.
+    assert re.fullmatch(rf"{ts_prev(radar_api)}-r1m202612041000h[0-9a-f]{{8}}", past)
 
     hrrr.frame_count = 19  # another lead of the same run
     second = _metadata(radar_api)["data"]["frames"][-1]["frame"]
     assert second != first
-    assert _metadata(radar_api)["data"]["frames"][0]["frame"] == past
+    assert _metadata(radar_api)["data"]["frames"][0]["frame"] != past
     _assert_error(client.get(_tile_url(first, *WET)), 503)  # cannot order: retry
 
     hrrr.latest_run_iso, hrrr.frame_count = "2026-12-04T11:00:00+00:00", 1
