@@ -1878,16 +1878,19 @@ async def _radar_motion_regions(
     extrapolated with. A ring without the pair -> 404 when it is older than
     the ring, 503 while the pipeline has not recorded it yet.
 
-    The pipeline records only its newest frame, so an entry older than the
-    ring's newest is final: a later merge into that frame (a region filled
-    in after the cycle) bumps the token but not the motion, and the entry
-    serves every version of the frame. Only the newest entry can still be
-    replaced; another version of it -> 503 until the next cycle.
+    The pipeline records only its newest frame, so the entry of a frame
+    that is no longer the newest past frame is final: a later merge into
+    that frame (a region filled in by the next fetch) bumps the token but
+    not the motion, and the entry serves every version of the frame. The
+    newest frame's entry can still be replaced; another version of it ->
+    503 until the next cycle. (The state dump that brings a cycle's frames
+    may come minutes before the one that brings its ring entry.)
     """
 
     t0, period0 = await _radar_data_resolve(frame0)
     t1, period1 = await _radar_data_resolve(frame1)
-    times = sorted(await _radar_data_frames())
+    listed = await _radar_data_frames()
+    times = sorted(listed)
     index = times.index(t0)
     if index + 1 >= len(times) or times[index + 1] != t1:
         raise _WeatherDataError(404, f"Radar frames {t0} and {t1} are not neighbours")
@@ -1899,8 +1902,9 @@ async def _radar_motion_regions(
         key, version = token1.order[0], token1.order[1]
     entry = nowcast_store.motion_entry(key) if nowcast_store is not None else None
     ring = nowcast_store.motion_timestamps() if nowcast_store is not None else []
-    if entry is not None and entry.version != version and key >= ring[-1]:
-        # The newest entry holds the flow of other content of this frame;
+    newest_past = max((t for t, f in listed.items() if f.period == "past"), default=key)
+    if entry is not None and entry.version != version and key >= newest_past:
+        # The entry holds the flow of other content of the newest frame;
         # the token is valid (resolved above), so the next cycle replaces it.
         raise _WeatherDataError(
             503, f"Radar motion for frame {t1} is not recorded yet",

@@ -379,6 +379,26 @@ def test_merge_into_an_older_frame_keeps_its_motion(motion_api):
     assert client.get(_motion_url(after[1], after[2], *KENTUCKY)).status_code == 200
 
 
+def test_merge_while_the_ring_lags_the_frames(motion_api):
+    # The dump with a cycle's frames can come before the one with its ring
+    # entry: the ring still ends at the previous frame, which the cycle
+    # merged into. That entry is final (a newer frame exists), so it serves;
+    # the newest pair is not recorded yet.
+    client = motion_api["client"]
+    nowcast = motion_api["nowcast"]
+    ts, t1 = motion_api["ts"], motion_api["times"][1]
+    nowcast._motion_ring = {t: e for t, e in nowcast._motion_ring.items() if t != ts}
+    merged = _radar()
+    merged[100:110, 100:110] = 64
+    asyncio.run(routes.frame_store.add_frame(RadarFrame(timestamp=t1, regions={"USCOMP": merged})))
+    frames = _frames(motion_api)
+    assert frames[1].startswith(f"{t1}-r2")
+    assert nowcast.motion_timestamps()[-1] == t1
+    response = client.get(_motion_url(frames[0], frames[1], *KENTUCKY))
+    assert response.status_code == 200, response.text
+    _assert_error(client.get(_motion_url(frames[1], frames[2], *KENTUCKY)), 503)
+
+
 def test_kentucky_tile_is_in_uscomp():
     lon, lat = _tile_lonlat(*KENTUCKY, np.array(128.0), np.array(128.0))
     assert -90 < float(lon) < -82 and 35 < float(lat) < 40

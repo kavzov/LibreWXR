@@ -228,11 +228,11 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   scan moves by zero). A pair ending in a nowcast frame takes the flow its
   anchor was extrapolated with, scaled by the step.
 - **Immutability.** The ring never rewrites an entry for the same frame
-  content. A merge into the newest frame changes its token, and the next
-  cycle replaces its entry (503 in between). A merge into an older frame
-  changes only its token: the pipeline never records that frame again, so
-  its entry is final and serves the new token too. Responses are immutable
-  like data tiles.
+  content, and it only ever records the pipeline's newest frame. A merge
+  into the newest frame changes its token, and the next cycle replaces its
+  entry (503 in between). Once a newer past frame exists, a frame's entry
+  is final: a merge into it changes only its token, and the entry serves
+  the new token too. Responses are immutable like data tiles.
 
 ## Cache and errors
 
@@ -243,7 +243,7 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
 | Token replaced by newer content, frame left the window, old palette revision | 410 | `no-store` |
 | Token newer than this worker, frame being replaced, no frames loaded, render failure | 503, `Retry-After: 5` where retrying helps | `no-store` |
 | Motion: frames not neighbours, pair older than the ring, motion disabled | 404 | `no-store` |
-| Motion: the pipeline has not recorded this pair's flow yet, or its newest entry holds another version of the frame | 503, `Retry-After: 5` | `no-store` |
+| Motion: the pipeline has not recorded this pair's flow yet, or `frame1` is the newest past frame and its entry holds another version of it | 503, `Retry-After: 5` | `no-store` |
 
 Data tiles carry `X-Frame-Timestamp` like palette tiles.
 
@@ -293,9 +293,14 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
   directory's orphan pruning after each snapshot.
 - Frames often get merged content after their cycle (a region filled in by
   the next fetch), which bumps their token. The pipeline records only its
-  newest frame, so every entry but the newest is final and serves any
-  version of its frame (same bytes for the new token); only the newest
-  entry answers 503 for another version until the next cycle replaces it.
+  newest frame, so the entry of every frame but the newest past one is
+  final and serves any version of it (same bytes for the new token). This
+  matters because the state dump that brings a cycle's frames can land
+  minutes before the one that brings its ring entry (the merge triggers a
+  dump before the nowcast finishes): the ring then still ends at the
+  previous, already merged frame. Only the newest past frame answers 503
+  for another version, and the pair ending at it is 503 until its entry
+  arrives.
 - `RADAR_DATA_FORMAT_VERSION` is also the `v1` path segment. Bump it on any
   change to the byte layout, flags, token grammar or geometry inputs.
 
