@@ -350,12 +350,33 @@ def test_pairs_outside_the_ring(motion_api):
     _assert_error(client.get(_motion_url(frames[1], frames[2], *KENTUCKY)), 503)
 
 
-def test_other_content_of_the_frame_asks_to_retry(motion_api):
+def test_other_content_of_the_newest_frame_asks_to_retry(motion_api):
     frames = _frames(motion_api)
     _record(motion_api["nowcast"], motion_api["ts"], version=2)
     _assert_error(
         motion_api["client"].get(_motion_url(frames[1], frames[2], *KENTUCKY)), 503,
     )
+
+
+def test_merge_into_an_older_frame_keeps_its_motion(motion_api):
+    # A region filled in after the cycle bumps the frame's token; the
+    # pipeline never records that frame again, so its entry serves the new
+    # token (before the fix every such pair was 503 until it left the ring).
+    client = motion_api["client"]
+    before = _frames(motion_api)
+    body = client.get(_motion_url(before[0], before[1], *KENTUCKY)).content
+    merged = _radar()
+    merged[100:110, 100:110] = 64
+    t1 = motion_api["times"][1]
+    asyncio.run(routes.frame_store.add_frame(RadarFrame(timestamp=t1, regions={"USCOMP": merged})))
+    after = _frames(motion_api)
+    assert after[1] != before[1] and after[0] == before[0]
+    assert motion_api["nowcast"].motion_entry(t1).version == 1
+    response = client.get(_motion_url(after[0], after[1], *KENTUCKY))
+    assert response.status_code == 200, response.text
+    assert response.content == body
+    # The pair ending there keeps its motion too.
+    assert client.get(_motion_url(after[1], after[2], *KENTUCKY)).status_code == 200
 
 
 def test_kentucky_tile_is_in_uscomp():

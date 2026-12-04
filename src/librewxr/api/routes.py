@@ -1877,6 +1877,12 @@ async def _radar_motion_regions(
     pair ending in a nowcast frame takes the flow the nowcast was
     extrapolated with. A ring without the pair -> 404 when it is older than
     the ring, 503 while the pipeline has not recorded it yet.
+
+    The pipeline records only its newest frame, so an entry older than the
+    ring's newest is final: a later merge into that frame (a region filled
+    in after the cycle) bumps the token but not the motion, and the entry
+    serves every version of the frame. Only the newest entry can still be
+    replaced; another version of it -> 503 until the next cycle.
     """
 
     t0, period0 = await _radar_data_resolve(frame0)
@@ -1892,15 +1898,15 @@ async def _radar_motion_regions(
         # Nowcast tokens name their anchor: the flow they were extrapolated with.
         key, version = token1.order[0], token1.order[1]
     entry = nowcast_store.motion_entry(key) if nowcast_store is not None else None
-    if entry is not None and entry.version != version:
-        # The ring holds the flow of other content of this frame; the
-        # token is valid (resolved above), so the pipeline is catching up.
+    ring = nowcast_store.motion_timestamps() if nowcast_store is not None else []
+    if entry is not None and entry.version != version and key >= ring[-1]:
+        # The newest entry holds the flow of other content of this frame;
+        # the token is valid (resolved above), so the next cycle replaces it.
         raise _WeatherDataError(
             503, f"Radar motion for frame {t1} is not recorded yet",
             _RADAR_DATA_RETRY_AFTER_SECONDS,
         )
     if entry is None:
-        ring = nowcast_store.motion_timestamps() if nowcast_store is not None else []
         if not ring or key > ring[-1]:
             raise _WeatherDataError(
                 503, f"Radar motion for frame {t1} is not recorded yet",
