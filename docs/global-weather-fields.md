@@ -141,6 +141,313 @@ uses the same bilinear spatial and temporal interpolation path as the tiles;
 point responses use `Cache-Control: no-store` so an active model update can
 revise the same valid timestamp immediately.
 
+## Numeric data tiles (WebGL clients)
+
+Palette tiles are finished pictures. Numeric data tiles carry the sampled
+values themselves, packed losslessly into RGBA PNG bytes, so a WebGL client can
+colour them with its own palette, interpolate in time between native valid
+times, and drive wind particles without another server round trip. The model
+run is part of every URL, so every successful response is immutable.
+
+### Metadata
+
+`/v2/weather/metadata.json` gains these keys. They are additive: no existing
+key changes meaning or shape.
+
+```json
+{
+  "data_format_version": 1,
+  "data_run": "20261203T1800Z",
+  "data_url_template": "http://localhost:8080/v2/weather/data/v1/{run}/{field}/{timestamp}/{z}/{x}/{y}.png",
+  "data_tile_size": 256,
+  "data_min_zoom": 0,
+  "data_max_zoom": 6,
+  "data_timestamps": [1796364000, 1796367600],
+  "data_fields": [
+    {"id": "temperature_2m", "unit": "°C", "kind": "scalar", "encoding": "uint16-rg",
+     "scale": 0.1, "offset": 0.0, "bias": 32768, "minimum": -100.0, "maximum": 60.0,
+     "nodata": "alpha-zero", "components": []},
+    {"id": "wind_uv", "unit": "m/s", "kind": "vector", "encoding": "int8-rg",
+     "scale": 0.4, "offset": 0.0, "bias": 128, "minimum": -50.8, "maximum": 50.8,
+     "nodata": "alpha-zero", "components": ["u", "v"]}
+  ],
+  "data_global": {
+    "url_template": "http://localhost:8080/v2/weather/data/v1/{run}/{field}/{timestamp}/global.png",
+    "projection": "equirectangular",
+    "width": 1440, "height": 720, "pixel_size": 0.25,
+    "west": -180.0, "north": 90.0, "east": 180.0, "south": -90.0,
+    "pixel_registration": "area",
+    "max_zoom": 2
+  }
+}
+```
+
+- `data_run` is the active IFS run as a URL token (`YYYYMMDDTHHMMZ`, UTC). It
+  is the same run as `active_model_run`, which keeps its ISO spelling. It is
+  `null` when no data tiles can be served.
+- `data_timestamps` lists **native** model valid times only. Unlike
+  `available_timestamps`, it never contains the interpolated precipitation
+  frames: the client interpolates in time itself.
+- `data_fields` lists every data id the server can sample, with its decoding
+  parameters. Clients must read `scale`, `offset` and `bias` from here rather
+  than hard-coding them.
+- `data_format_version` is also the `v1` path segment. It changes whenever the
+  byte layout, a codec, or the tile/texture geometry changes, so old immutable
+  URLs never return differently encoded bytes.
+
+### URLs
+
+```http
+GET /v2/weather/data/v1/{run}/{field}/{timestamp}/{z}/{x}/{y}.png
+GET /v2/weather/data/v1/{run}/{field}/{timestamp}/global.png
+```
+
+`field` is one of `temperature_2m`, `dewpoint_2m`, `relative_humidity_2m`,
+`pressure_msl`, `wind_speed_10m`, `wind_uv`. Tiles are 256 px XYZ Web Mercator
+tiles from z0 to `data_max_zoom` (6); pixel centres are at
+`(x + (i + 0.5) / 256, y + (j + 0.5) / 256)` in tile units, exactly as the
+palette tiles. Above z6 the client magnifies the z6 parent tile (MapLibre:
+`maxzoom` on the source, or the custom layer picks the parent tile). Sampling
+is the same bilinear path and cached sampling plans as the palette tiles,
+always at a native valid time, without time interpolation.
+
+### Byte layout
+
+Every response is an 8-bit RGBA PNG without `gAMA`, `sRGB`, `iCCP` or `cHRM`
+chunks. Blue is always 0. Alpha is 255 for data and 0 for nodata.
+
+**Scalars, `uint16-rg`:**
+
+```text
+packed   = R * 256 + G
+physical = (packed - bias) * scale + offset
+```
+
+| Field | Unit | Step (`scale`) | `bias` | Range |
+|---|---|---|---|---|
+| `temperature_2m` | °C | 0.1 | 32768 | −100 … 60 |
+| `dewpoint_2m` | °C | 0.1 | 32768 | −120 … 50 |
+| `relative_humidity_2m` | % | 0.1 | 0 | 0 … 100 |
+| `pressure_msl` | hPa | 0.1 | 0 | 800 … 1100 |
+| `wind_speed_10m` | m/s | 0.1 | 0 | 0 … 150 |
+
+For the int16-stored fields `packed` is the stored int16 value plus 32768;
+uint16-stored fields keep their stored value. The tiles therefore lose nothing
+beyond the 0.1 storage step and the bilinear sampling. Values outside the range
+are clipped to it. Relative humidity is derived and never stored; its data
+tiles use a 0.1% step instead of the 1% metadata step so client-side gradients
+do not band.
+
+**Wind vectors, `int8-rg` (`wind_uv`):**
+
+```text
+u = (R - 128) * 0.4    eastward, m/s
+v = (G - 128) * 0.4    northward, m/s
+```
+
+One tile carries both components, so a particle layer needs one request per
+valid time. The 0.4 m/s step covers ±50.8 m/s. A vector with a longer
+component is shortened, keeping its direction (on the measured run the
+largest 10 m component was 30.1 m/s; nothing was clipped). Exact speed for
+colouring stays available as the 16-bit `wind_speed_10m` field. Because each
+channel is a plain linear value, `wind_uv` textures may use hardware `LINEAR`
+filtering; the packed 16-bit scalars may not (see below). Nodata is
+`R = G = 128, A = 0`.
+
+### Global texture for low zooms
+
+`global.png` is one 1440 × 720 equirectangular image per field and valid time,
+0.25° per texel, rows north to south. Texel `(col, row)` holds the value at its
+cell centre:
+
+```text
+lon = -180 + (col + 0.5) * 0.25
+lat =   90 - (row + 0.5) * 0.25
+```
+
+Use it up to map zoom `data_global.max_zoom` (2 in MapLibre's 512 px zoom
+convention: a 2048 px world against 1440 texels) and on a globe, where one
+equirectangular texture is simpler than Mercator tiles and reaches the poles.
+Wrap longitude (`REPEAT` on S, or `mod` in manual filtering); clamp latitude.
+
+### Cache and errors
+
+| Response | Status | `Cache-Control` |
+|---|---|---|
+| Data tile or texture | 200, or 304 for a matching `If-None-Match` | `public, max-age=31536000, immutable`, plus `ETag` |
+| Unknown field, malformed run, a timestamp that is not a native valid time of that run, z above `data_max_zoom`, x/y out of range | 404 | `no-store` |
+| Run older than the active run | 410 | `no-store` |
+| Run newer than this worker's active run, publication in progress, no data, render failure | 503, `Retry-After: 30` where retrying helps | `no-store` |
+
+A 410 means a new model run was published: fetch metadata again and switch
+`run`. In multi mode different render workers can briefly disagree about the
+active run; a 503 for a newer run is that window and clears within seconds.
+Old runs are not kept: there is no URL that serves a replaced run.
+
+On the server the tiles share the tile cache (namespace `weather-data`, keyed
+by format version, run, field, valid time and tile) and the single-flight
+render path of the palette tiles. Because the run is in the key, they are not
+invalidated when a new run arrives and simply age out of the LRU. Each request
+reads the run and its frames as one consistent snapshot, so a publication that
+lands mid-request can never put another run's values under an immutable URL.
+
+### Decoding in JavaScript
+
+Decode without premultiplication or colour conversion. For pixels with
+alpha 255 premultiplication is harmless; alpha-0 pixels are nodata anyway.
+
+```js
+async function loadDataTile(url, encoding) {
+  const response = await fetch(url);
+  if (response.status === 410) throw new Error('model run replaced: reload metadata');
+  if (!response.ok) throw new Error(`data tile ${response.status}`);
+  const bitmap = await createImageBitmap(await response.blob(), {
+    premultiplyAlpha: 'none',
+    colorSpaceConversion: 'none',
+  });
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  context.drawImage(bitmap, 0, 0);
+  const rgba = context.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  const count = bitmap.width * bitmap.height;
+
+  if (encoding.encoding === 'int8-rg') {
+    const u = new Float32Array(count);
+    const v = new Float32Array(count);
+    for (let i = 0, p = 0; i < count; i++, p += 4) {
+      const valid = rgba[p + 3] !== 0;
+      u[i] = valid ? (rgba[p] - encoding.bias) * encoding.scale : NaN;
+      v[i] = valid ? (rgba[p + 1] - encoding.bias) * encoding.scale : NaN;
+    }
+    return { width: bitmap.width, height: bitmap.height, u, v };
+  }
+  const values = new Float32Array(count);
+  for (let i = 0, p = 0; i < count; i++, p += 4) {
+    values[i] = rgba[p + 3] === 0
+      ? NaN
+      : (rgba[p] * 256 + rgba[p + 1] - encoding.bias) * encoding.scale + encoding.offset;
+  }
+  return { width: bitmap.width, height: bitmap.height, values };
+}
+```
+
+`encoding` is the matching entry of `data_fields`. Successful responses are
+immutable, so the browser HTTP cache handles repeat requests.
+
+### Decoding in GLSL (WebGL 2)
+
+Upload the PNG bytes unchanged:
+
+```js
+gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+```
+
+Never use `LINEAR` filtering on a `uint16-rg` texture: the GPU would blend the
+high and low bytes separately and produce jumps wherever the high byte
+changes. Decode the four neighbours and filter by hand:
+
+```glsl
+#version 300 es
+precision highp float;
+
+uniform sampler2D u_data;      // RGBA8, NEAREST
+uniform vec3 u_codec;          // scale, offset, bias from data_fields
+
+// Value of one texel; valid = 0 for nodata.
+float texelValue(ivec2 p, out float valid) {
+  vec4 t = texelFetch(u_data, p, 0);
+  valid = step(0.5, t.a);
+  float packed = floor(t.r * 255.0 + 0.5) * 256.0 + floor(t.g * 255.0 + 0.5);
+  return (packed - u_codec.z) * u_codec.x + u_codec.y;
+}
+
+// Bilinear value at uv in [0, 1]; .y is the data coverage (0 = nodata).
+vec2 sampleField(vec2 uv) {
+  ivec2 size = textureSize(u_data, 0);
+  vec2 pos = uv * vec2(size) - 0.5;
+  ivec2 p = ivec2(floor(pos));
+  vec2 f = pos - floor(pos);
+  ivec2 hi = size - 1;
+  float a00, a10, a01, a11;
+  float v00 = texelValue(clamp(p, ivec2(0), hi), a00);
+  float v10 = texelValue(clamp(p + ivec2(1, 0), ivec2(0), hi), a10);
+  float v01 = texelValue(clamp(p + ivec2(0, 1), ivec2(0), hi), a01);
+  float v11 = texelValue(clamp(p + ivec2(1, 1), ivec2(0), hi), a11);
+  vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y),
+                (1.0 - f.x) * f.y, f.x * f.y) * vec4(a00, a10, a01, a11);
+  float coverage = w.x + w.y + w.z + w.w;
+  if (coverage <= 0.0) return vec2(0.0);
+  return vec2(dot(vec4(v00, v10, v01, v11), w) / coverage, coverage);
+}
+
+// Time interpolation between two native valid times, t in [0, 1]:
+//   float value = mix(sampleField0(uv).x, sampleField1(uv).x, t);
+// then look the value up in a 1D palette texture.
+```
+
+For `wind_uv` the decode is linear per channel, so `LINEAR` filtering is safe:
+
+```glsl
+uniform sampler2D u_wind;      // RGBA8, LINEAR
+vec2 windAt(vec2 uv) {
+  return (texture(u_wind, uv).rg * 255.0 - 128.0) * 0.4;   // m/s (u, v)
+}
+```
+
+Clamping at tile edges makes the outermost half texel repeat the edge value;
+a client that stitches neighbouring tiles into one texture, or samples the
+neighbour tile for edge texels, avoids the hairline. An alternative to manual
+filtering is to decode on the CPU (JavaScript example above) into an `R32F`
+texture with `NEAREST` filtering and manual bilinear, or into `R16F` after
+subtracting a field-specific offset (half floats keep 0.1 °C but not 0.1 hPa
+near 1000 hPa), which WebGL 2 can filter with `LINEAR`.
+
+### Sizes and render time
+
+Measured with `scripts/benchmark_weather_tiles.py --mode data` on real IFS
+fields (run 2026-12-03 18Z, valid 2026-12-04 07Z, regridded to 0.1°), mean of a
+3 × 3 tile block over central Europe, 256 px, PNG level 6; palette tiles are
+the default PNG8 at the same tiles. kB = 1000 bytes.
+
+| Field | z0 | z3 | z5 | z6 | Palette z3 | Palette z6 | Global texture |
+|---|---|---|---|---|---|---|---|
+| `temperature_2m` | 64 kB | 41 kB | 23 kB | 17 kB | 10 kB | 17 kB | 697 kB |
+| `dewpoint_2m` | 65 kB | 41 kB | 23 kB | 17 kB | 9 kB | 13 kB | 709 kB |
+| `relative_humidity_2m` | 89 kB | 67 kB | 40 kB | 28 kB | 17 kB | 13 kB | 1141 kB |
+| `pressure_msl` | 54 kB | 28 kB | 15 kB | 11 kB | 13 kB | 10 kB | 522 kB |
+| `wind_speed_10m` | 63 kB | 42 kB | 23 kB | 16 kB | 16 kB | 21 kB | 749 kB |
+| `wind_uv` | 82 kB | 45 kB | 21 kB | 13 kB | — | — | 867 kB |
+
+On an Apple-silicon Mac with the Rust sampler a cold data tile takes 4–9 ms
+(sampling 0.8–2.1 ms, the rest PNG encoding); the global texture takes
+100–180 ms and peaks at about 22 MB of Python allocations. Data tiles are 2–4
+times larger than palette tiles at low zoom because they keep every 0.1 step
+instead of a few hundred colours, but a client needs only native valid times:
+time interpolation and recolouring cost no further requests. PNG level 9 saves
+5–10% for 7–10 times the encode time. Lossless WebP would save another 35–40%
+(697 → 435 kB for the temperature texture) but encodes about 5 times slower;
+it is a possible later `.webp` variant, not part of format version 1.
+
+Client magnification from z6 stays within about one storage step of exact
+deeper sampling (p99 0.09 °C, 0.08 hPa, 0.26–0.35% RH; worst pixel 0.31 °C).
+From z5 the p99 is 0.10–0.13 °C but single pixels reach 0.7 °C near steep
+terrain, and from z4 2 °C. That is why `data_max_zoom` is 6.
+
+### Assumptions
+
+- Data tiles sample IFS alone. Continuous public fields resolve to IFS alone
+  today; if a regional model is ever blended into the palette layers, data
+  tiles will not follow until a new format version says so.
+- Precipitation has no data tiles; it keeps the radar/nowcast path.
+- The 0.4 m/s wind step and the 0.1% humidity step are fixed by format
+  version 1.
+- Replaced runs are not served. A client keeps tiles it already holds, but new
+  requests for an old run get 410.
+
 ## Attribution
 
 Applications displaying these layers should show the metadata attribution:
@@ -228,6 +535,9 @@ use matching weather-field settings.
 - The internal cache key includes field, model/grid/content version,
   timestamp, coordinates, size, palette, format, encoding settings, and
   renderer version.
+- Numeric data tiles (`/v2/weather/data/...`) carry the model run in the URL
+  and are `public, max-age=31536000, immutable`; a CDN may keep them as long
+  as it likes. Their errors are `no-store`.
 - Prefer WebP or quantized PNG for bandwidth. Exact PNG8 remains lossless;
   `LIBREWXR_WEATHER_PNG_MODE=lossless` is available when palette quantization
   is unacceptable.
@@ -246,5 +556,5 @@ use matching weather-field settings.
 - Linear time interpolation makes animation continuous but does not add
   forecast skill between model valid times.
 - Palette tiles are visual products, not numeric rasters. Do not recover
-  scientific values by reverse-mapping PNG/WebP colours; expose a dedicated
-  numeric API in a future change if exact point values are required.
+  scientific values by reverse-mapping PNG/WebP colours; use the numeric data
+  tiles or the point endpoint instead.

@@ -98,3 +98,41 @@ kernels outside the GIL. No Rayon dependency or internal thread pool is used.
 Parity tests permit at most half one field encoding step and cover nearest,
 bilinear, fused temporal interpolation, dateline wrapping, grid boundaries,
 nodata, humidity, wind speed, and deterministic random inputs.
+
+## Numeric data tiles
+
+`--mode data` measures the numeric data tiles and the global data texture
+(see the "Numeric data tiles" section of `docs/global-weather-fields.md`)
+instead of the palette path:
+
+```bash
+.venv/bin/python scripts/benchmark_weather_tiles.py --mode data \
+  --iterations 3 --output /tmp/weather-data.json
+```
+
+For every data field it renders 3 × 3 tile blocks over central Europe and the
+Alps at z0/z2/z3/z4/z5/z6 and reports cold and warm render time (sampling and
+PNG encoding separately), mean bytes at PNG levels 6 and 9, and the palette
+PNG of the same tile for comparison. It also renders the 1440 × 720 global
+texture, and measures client-overzoom error: interior child tiles two zooms
+below z4/z5/z6, magnified bilinearly from their parent as a GPU would, against
+exact sampling at the child zoom.
+
+The synthetic fixture is too smooth for realistic sizes. `--fields-dir DIR`
+loads real 0.1° IFS arrays instead, one encoded `.npy` per field named
+`<timestamp>_<field>.npy` (`temperature_2m`, `dew_point_2m`, `pressure_msl`,
+`wind_u_10m`, `wind_v_10m`, as produced by `ECMWFGrid._read_regridded` plus
+`encode_field`) and an optional `meta.json` with `reference_time`. The table
+in `docs/global-weather-fields.md` comes from IFS run 2026-12-03 18Z, valid
+2026-12-04 07Z, on an Apple-silicon Mac with the Rust sampler:
+
+| Measure | Result |
+|---|---|
+| Data tile, cold / warm render | 4–9 ms / 3.2–8.3 ms (sampling 0.8–2.1 ms) |
+| Data tile bytes, z3 / z6 | 28–67 kB / 11–28 kB per 256 px tile |
+| Palette PNG8 bytes, z3 / z6 | 9–17 kB / 10–21 kB |
+| Global texture, render / bytes | 100–180 ms / 522–1141 kB |
+| PNG level 9 vs 6 | 5–10% smaller, 7–10× slower to encode |
+| Overzoom error from z6, p99 | 0.09 °C, 0.08 hPa, 0.35% RH, 0.08 m/s speed |
+| Overzoom error from z5, p99 / max | 0.13 °C / 0.72 °C |
+| Largest 10 m wind component | 30.1 m/s (`wind_uv` limit 50.8 m/s) |

@@ -9,6 +9,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -74,6 +75,8 @@ MEMMAP_FORMAT_VERSION = 2
 ACTIVE_MANIFEST_VERSION = 1
 ACTIVE_MANIFEST_NAME = "active.json"
 RUN_DIRECTORY_NAME = "runs"
+# Run key inside v2 memmap basenames: v2_r<run key>_t<timestamp>_<name>.dat
+_MEMMAP_RUN_KEY = re.compile(r"^v\d+_r([0-9A-Za-z]+)_t-?\d+_")
 
 # Exact Open-Meteo data_spatial child names verified against the IFS .om files.
 IFS_FIELD_VARIABLES: dict[WeatherField, str] = {
@@ -1368,14 +1371,21 @@ class ECMWFGrid:
         plan: SamplingPlan,
         timestamp: int | None,
         bilinear: bool,
+        frames: dict[int, WeatherFrame] | None = None,
     ) -> np.ndarray:
-        """Sample native frames, interpolate requested points, then derive."""
+        """Sample native frames, interpolate requested points, then derive.
 
+        ``frames`` pins sampling to a snapshot captured by
+        :meth:`weather_snapshot`; by default the live mapping is read.
+        """
+
+        if frames is None:
+            frames = self._timesteps
         spec = field_spec(field)
         if spec.derived:
             dependencies = [
                 self._sample_field_with_plan(
-                    dependency, plan, timestamp, bilinear
+                    dependency, plan, timestamp, bilinear, frames
                 )
                 for dependency in spec.dependencies
             ]
@@ -1388,7 +1398,6 @@ class ECMWFGrid:
         if field not in REQUIRED_WEATHER_FIELDS:
             raise KeyError(f"{self.name} does not provide {field.value}")
 
-        frames = self._timesteps
         timestamps = self._field_timestamps(field, frames)
         if not timestamps:
             return np.full(plan.shape, np.nan, dtype=np.float32)
@@ -1467,6 +1476,68 @@ class ECMWFGrid:
         plan = self.sampling_plan(z, x, y, tile_size, padding)
         return self._sample_field_with_plan(
             normalized, plan, timestamp, bilinear
+        )
+
+    def latlon_sampling_plan(
+        self, lat: np.ndarray, lon: np.ndarray
+    ) -> SamplingPlan:
+        """Build an uncached plan for arbitrary output coordinates."""
+
+        return self._build_sampling_plan(lat, lon)
+
+    def weather_snapshot(self) -> tuple[str | None, dict[int, WeatherFrame]]:
+        """Return the active run and its frames as one consistent pair.
+
+        Publication assigns the frame mapping and the reference time in two
+        steps, so two plain attribute reads can straddle a model update.
+        Persisted memmap names carry their run key; the pair is accepted only
+        when the frames belong to the run read next to them.
+        """
+
+        for _attempt in range(16):
+            reference_time = self._reference_time
+            frames = self._timesteps
+            if (
+                frames is self._timesteps
+                and reference_time == self._reference_time
+                and self._frames_belong_to_run(frames, reference_time)
+            ):
+                return reference_time, frames
+            time.sleep(0.001)
+        raise RuntimeError("ECMWF weather publication in progress")
+
+    def _frames_belong_to_run(
+        self,
+        frames: dict[int, WeatherFrame],
+        reference_time: str | None,
+    ) -> bool:
+        if reference_time is None:
+            return not frames
+        expected = self._run_key(reference_time)
+        for frame in frames.values():
+            for values in frame.fields.values():
+                filename = getattr(values, "filename", None)
+                if filename is None:
+                    continue
+                match = _MEMMAP_RUN_KEY.search(Path(filename).name)
+                # Pre-v2 memmap names carry no run key and cannot be checked.
+                return match is None or match.group(1) == expected
+        return True
+
+    def sample_native_plan(
+        self,
+        field: WeatherField,
+        plan: SamplingPlan,
+        timestamp: int,
+        frames: dict[int, WeatherFrame],
+    ) -> np.ndarray:
+        """Bilinearly sample one native valid time of a captured snapshot."""
+
+        normalized = WeatherField(field)
+        if normalized is WeatherField.PRECIPITATION:
+            raise ValueError("precipitation has no native-plan sampling path")
+        return self._sample_field_with_plan(
+            normalized, plan, timestamp, True, frames
         )
 
     def sample_tile(

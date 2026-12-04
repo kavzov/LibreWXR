@@ -14,6 +14,7 @@ import psutil
 from PIL import Image
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from datetime import datetime
 
@@ -36,6 +37,8 @@ from librewxr.api.models import (
     StormCellProperties,
     StormCellsData,
     StormCellsResponse,
+    WeatherDataFieldEncoding,
+    WeatherDataGlobalTexture,
     WeatherMapsResponse,
     WeatherMetadataResponse,
     WeatherPaletteInfo,
@@ -95,6 +98,25 @@ from librewxr.tiles.render_queue import BoundedRenderQueue
 from librewxr.tiles.satellite_renderer import (
     render_gmgsi_composite_tile,
     render_gmgsi_tile,
+)
+from librewxr.tiles.weather_data import (
+    SCALAR_DATA_CODECS,
+    WEATHER_DATA_FORMAT_VERSION,
+    WEATHER_DATA_GLOBAL_HEIGHT,
+    WEATHER_DATA_GLOBAL_MAX_ZOOM,
+    WEATHER_DATA_GLOBAL_PIXEL_SIZE,
+    WEATHER_DATA_GLOBAL_WIDTH,
+    WEATHER_DATA_MAX_ZOOM,
+    WEATHER_DATA_MIN_ZOOM,
+    WEATHER_DATA_TILE_SIZE,
+    WIND_UV_CODEC,
+    WIND_UV_ID,
+    available_data_ids,
+    native_fields_for,
+    parse_weather_data_run_id,
+    render_weather_data_global,
+    render_weather_data_tile,
+    weather_data_run_id,
 )
 from librewxr.tiles.weather_renderer import (
     WEATHER_RENDERER_VERSION,
@@ -1066,7 +1088,90 @@ async def weather_metadata(response: Response) -> WeatherMetadataResponse:
         formats=list(_WEATHER_TILE_FORMATS),
         min_zoom=0,
         max_zoom=settings.max_zoom,
+        **_weather_data_metadata(host),
     )
+
+
+def _weather_data_snapshot() -> tuple[str | None, dict]:
+    """Active run token and frames, read as one consistent pair."""
+
+    snapshot = getattr(ecmwf_grid, "weather_snapshot", None)
+    if snapshot is None:
+        return None, {}
+    reference_time, frames = snapshot()
+    return weather_data_run_id(reference_time), frames
+
+
+def _weather_data_timestamps(frames: dict, data_ids: list[str]) -> list[int]:
+    """Native valid times carrying every component of ``data_ids``."""
+
+    required = {field for data_id in data_ids for field in native_fields_for(data_id)}
+    return sorted(
+        timestamp
+        for timestamp, frame in frames.items()
+        if required and all(frame.has_field(field) for field in required)
+    )
+
+
+def _weather_data_encoding(data_id: str) -> WeatherDataFieldEncoding:
+    if data_id == WIND_UV_ID:
+        return WeatherDataFieldEncoding(
+            id=data_id,
+            unit="m/s",
+            kind="vector",
+            encoding="int8-rg",
+            scale=WIND_UV_CODEC.scale,
+            offset=0.0,
+            bias=WIND_UV_CODEC.bias,
+            minimum=-WIND_UV_CODEC.limit,
+            maximum=WIND_UV_CODEC.limit,
+            components=["u", "v"],
+        )
+    codec = SCALAR_DATA_CODECS[data_id]
+    return WeatherDataFieldEncoding(
+        id=data_id,
+        unit=field_spec(codec.field).unit,
+        kind="scalar",
+        encoding="uint16-rg",
+        scale=codec.scale,
+        offset=codec.offset,
+        bias=codec.bias,
+        minimum=codec.minimum,
+        maximum=codec.maximum,
+    )
+
+
+def _weather_data_metadata(host: str) -> dict:
+    """Additive metadata keys describing the numeric data tiles."""
+
+    prefix = f"{host}/v2/weather/data/v{WEATHER_DATA_FORMAT_VERSION}/{{run}}/{{field}}/{{timestamp}}"
+    data_ids = available_data_ids(ecmwf_grid)
+    try:
+        run, frames = _weather_data_snapshot()
+    except RuntimeError:
+        run, frames = None, {}
+    timestamps = _weather_data_timestamps(frames, data_ids) if run else []
+    return {
+        "data_format_version": WEATHER_DATA_FORMAT_VERSION,
+        "data_run": run if timestamps else None,
+        "data_url_template": f"{prefix}/{{z}}/{{x}}/{{y}}.png",
+        "data_tile_size": WEATHER_DATA_TILE_SIZE,
+        "data_min_zoom": WEATHER_DATA_MIN_ZOOM,
+        "data_max_zoom": WEATHER_DATA_MAX_ZOOM,
+        "data_timestamps": timestamps,
+        "data_fields": [_weather_data_encoding(data_id) for data_id in data_ids],
+        "data_global": WeatherDataGlobalTexture(
+            url_template=f"{prefix}/global.png",
+            width=WEATHER_DATA_GLOBAL_WIDTH,
+            height=WEATHER_DATA_GLOBAL_HEIGHT,
+            pixel_size=WEATHER_DATA_GLOBAL_PIXEL_SIZE,
+            west=-180.0,
+            north=90.0,
+            east=180.0,
+            south=-90.0,
+            max_zoom=WEATHER_DATA_GLOBAL_MAX_ZOOM,
+        ),
+    }
 
 
 @router.get(
@@ -1273,6 +1378,169 @@ async def weather_field_tile(
         etag=etag,
         content_type=_content_type(ext),
         max_age=_WEATHER_TILE_MAX_AGE,
+    )
+
+
+_WEATHER_DATA_IMMUTABLE = "public, max-age=31536000, immutable"
+_WEATHER_DATA_RETRY_AFTER_SECONDS = 30
+
+
+class _WeatherDataError(Exception):
+    """An error response for the data endpoints that keeps its headers.
+
+    The app-wide HTTPException handler drops ``exc.headers``; data errors
+    need ``no-store`` (never cache an error under an immutable URL) and
+    sometimes ``Retry-After``.
+    """
+
+    def __init__(self, status_code: int, detail: str, retry_after: int | None = None):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+        self.retry_after = retry_after
+
+    def response(self) -> JSONResponse:
+        headers = {"Cache-Control": "no-store"}
+        if self.retry_after is not None:
+            headers["Retry-After"] = str(self.retry_after)
+        return JSONResponse(
+            status_code=self.status_code,
+            content={"detail": self.detail},
+            headers=headers,
+        )
+
+
+def _weather_data_resolve(run: str, field: str, timestamp: int) -> dict:
+    """Validate an immutable data URL against this worker's active run.
+
+    Returns the frames snapshot to sample. Errors:
+    unknown field, malformed run, or a valid time the run does not carry
+    -> 404; a run older than the active one -> 410 (re-read metadata);
+    a newer run (another worker already switched) or no data -> 503.
+    """
+
+    if ecmwf_grid is None:
+        raise _WeatherDataError(503, "Weather field data not available")
+    if field not in available_data_ids(ecmwf_grid):
+        raise _WeatherDataError(404, f"Unknown weather data field: {field}")
+    requested = parse_weather_data_run_id(run)
+    if requested is None:
+        raise _WeatherDataError(404, f"Malformed model run: {run}; expected YYYYMMDDTHHMMZ")
+    try:
+        active_run, frames = _weather_data_snapshot()
+    except RuntimeError as exc:
+        raise _WeatherDataError(
+            503, "Weather model run is being published",
+            _WEATHER_DATA_RETRY_AFTER_SECONDS,
+        ) from exc
+    active = parse_weather_data_run_id(active_run) if active_run else None
+    if active is None:
+        raise _WeatherDataError(503, "Weather field data not available")
+    if requested < active:
+        raise _WeatherDataError(
+            410, f"Model run {run} was replaced by {active_run}; reload metadata"
+        )
+    if requested > active:
+        raise _WeatherDataError(
+            503, f"Model run {run} is not loaded here yet",
+            _WEATHER_DATA_RETRY_AFTER_SECONDS,
+        )
+    if timestamp not in _weather_data_timestamps(frames, [field]):
+        raise _WeatherDataError(
+            404, f"Timestamp {timestamp} is not a native valid time of run {run}"
+        )
+    return frames
+
+
+async def _weather_data_response(
+    request: Request,
+    cache_key: tuple,
+    render: Callable[[], bytes],
+) -> Response:
+    cached = tile_cache.get(cache_key) if tile_cache is not None else None
+    if isinstance(cached, CachedRender):
+        rendered = cached
+    else:
+        async def _render_once() -> CachedRender:
+            data = await asyncio.to_thread(render)
+            result = CachedRender(data, compute_etag(data))
+            if tile_cache is not None:
+                tile_cache.put(cache_key, result)
+            return result
+
+        try:
+            rendered = await _weather_tile_singleflight(cache_key, _render_once)
+        except Exception as exc:
+            logger.exception("Weather data render failed: %s", exc)
+            return _WeatherDataError(503, "Weather data rendering failed").response()
+    return conditional_response(
+        request=request,
+        body=rendered.data,
+        etag=rendered.etag,
+        content_type="image/png",
+        max_age=_WEATHER_TILE_MAX_AGE,
+        extra_headers={"Cache-Control": _WEATHER_DATA_IMMUTABLE},
+    )
+
+
+@router.get(
+    f"/v2/weather/data/v{WEATHER_DATA_FORMAT_VERSION}"
+    "/{run}/{field}/{timestamp}/{z}/{x}/{y}.png",
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def weather_data_tile(
+    request: Request,
+    run: str,
+    field: str,
+    timestamp: int,
+    z: int = Path(ge=0),
+    x: int = Path(ge=0),
+    y: int = Path(ge=0),
+) -> Response:
+    """Lossless numeric field tile of one native valid time of one run."""
+
+    try:
+        if z > WEATHER_DATA_MAX_ZOOM:
+            raise _WeatherDataError(
+                404,
+                f"Zoom {z} exceeds data max zoom {WEATHER_DATA_MAX_ZOOM}; "
+                "overzoom the parent tile",
+            )
+        if x >= 2**z or y >= 2**z:
+            raise _WeatherDataError(404, "Tile coordinates out of range")
+        frames = _weather_data_resolve(run, field, timestamp)
+    except _WeatherDataError as exc:
+        return exc.response()
+    grid = ecmwf_grid
+    return await _weather_data_response(
+        request,
+        ("weather-data", WEATHER_DATA_FORMAT_VERSION, run, field, timestamp, z, x, y),
+        lambda: render_weather_data_tile(grid, frames, field, timestamp, z, x, y),
+    )
+
+
+@router.get(
+    f"/v2/weather/data/v{WEATHER_DATA_FORMAT_VERSION}"
+    "/{run}/{field}/{timestamp}/global.png",
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def weather_data_global(
+    request: Request,
+    run: str,
+    field: str,
+    timestamp: int,
+) -> Response:
+    """Whole-globe 0.25-degree numeric texture for low zooms."""
+
+    try:
+        frames = _weather_data_resolve(run, field, timestamp)
+    except _WeatherDataError as exc:
+        return exc.response()
+    grid = ecmwf_grid
+    return await _weather_data_response(
+        request,
+        ("weather-data", WEATHER_DATA_FORMAT_VERSION, run, field, timestamp, "global"),
+        lambda: render_weather_data_global(grid, frames, field, timestamp),
     )
 
 
