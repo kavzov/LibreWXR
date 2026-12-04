@@ -11,6 +11,14 @@ two revisions::
         --iterations 5 --parallel 8 --native-render off \
         --output /tmp/weather-before.json
 
+``--mode data`` measures the numeric data tiles and the global data texture
+instead (render time, PNG bytes next to the palette tile of the same tile,
+client-overzoom error). ``--fields-dir`` loads real encoded 0.1-degree IFS
+arrays named ``<timestamp>_<field>.npy`` instead of the synthetic model::
+
+    .venv/bin/python scripts/benchmark_weather_tiles.py --mode data \
+        --fields-dir /tmp/ifs --output /tmp/weather-data.json
+
 Run it on an otherwise idle machine. Absolute timings are machine-specific;
 the case keys, fixtures, encoded sizes, and decoded pixels are deterministic.
 """
@@ -44,6 +52,16 @@ from librewxr.sources.world.ifs import grid as ifs_module
 from librewxr.sources.world.ifs.grid import ECMWFGrid
 from librewxr.sources.world.ifs.models import WeatherFrame
 from librewxr.tiles.cache import CachedRender, TileCache
+from librewxr.tiles.weather_data import (
+    SCALAR_DATA_CODECS,
+    WEATHER_DATA_IDS,
+    WIND_UV_CODEC,
+    WIND_UV_ID,
+    encode_data_png,
+    render_weather_data_global,
+    sample_weather_data_global,
+    sample_weather_data_tile,
+)
 from librewxr.tiles.weather_renderer import (
     WEATHER_RENDERER_VERSION,
     render_scalar_weather_tile,
@@ -59,6 +77,24 @@ FIELD_CASES: tuple[tuple[WeatherField, str], ...] = (
 SIZES = (256, 512)
 FORMATS = ("png", "webp")
 ZOOMS = (3, 6, 10)
+# Production IFS geometry, captured before the synthetic source shrinks it.
+_PRODUCTION_GEOMETRY = (
+    ifs_module.PIXEL_SIZE,
+    ifs_module.GRID_WIDTH,
+    ifs_module.GRID_HEIGHT,
+    ifs_module.GRID_SHAPE,
+)
+DATA_ZOOMS = (0, 2, 3, 4, 5, 6)
+# Tile blocks around these points; the Alps add sharp terrain gradients.
+DATA_ANCHORS = (("europe", 52.0, 15.0), ("alps", 46.5, 10.0))
+OVERZOOM_SOURCES = (4, 5, 6)
+DATA_PALETTES = {
+    "temperature_2m": "temperature",
+    "dewpoint_2m": "dewpoint",
+    "relative_humidity_2m": "humidity",
+    "pressure_msl": "pressure",
+    "wind_speed_10m": "wind_speed",
+}
 T0 = 1_700_000_000
 T1 = T0 + 3_600
 TIMESTAMP = T0 + 1_800
@@ -338,6 +374,334 @@ def run_benchmark(iterations: int, parallel: int, native_render: str = "auto") -
     }
 
 
+# --- numeric data tiles -------------------------------------------------------
+
+
+def _set_geometry(geometry: tuple) -> None:
+    (
+        ifs_module.PIXEL_SIZE,
+        ifs_module.GRID_WIDTH,
+        ifs_module.GRID_HEIGHT,
+        ifs_module.GRID_SHAPE,
+    ) = geometry
+
+
+def _build_real_source(fields_dir: Path) -> tuple[ECMWFGrid, NWPChain, int]:
+    """Load real encoded IFS arrays ``<timestamp>_<field>.npy`` (0.1 degree)."""
+
+    _set_geometry(_PRODUCTION_GEOMETRY)
+    needed = (
+        WeatherField.TEMPERATURE_2M,
+        WeatherField.DEWPOINT_2M,
+        WeatherField.PRESSURE_MSL,
+        WeatherField.WIND_U_10M,
+        WeatherField.WIND_V_10M,
+    )
+    timestamps = sorted(
+        {int(path.name.split("_", 1)[0]) for path in fields_dir.glob("*.npy")}
+    )
+    grid = ECMWFGrid()
+    for timestamp in timestamps:
+        paths = {field: fields_dir / f"{timestamp}_{field.value}.npy" for field in needed}
+        if all(path.exists() for path in paths.values()):
+            fields = {field: np.load(path) for field, path in paths.items()}
+            grid._timesteps[timestamp] = WeatherFrame(timestamp, fields)
+    if not grid._timesteps:
+        raise SystemExit(f"no complete IFS timestep in {fields_dir}")
+    meta = fields_dir / "meta.json"
+    reference = (
+        json.loads(meta.read_text())["reference_time"]
+        if meta.exists()
+        else "2026-01-01T00:00:00Z"
+    )
+    grid._reference_time = reference
+    grid._content_version = 1
+    return grid, NWPChain([grid]), min(grid._timesteps)
+
+
+def _anchor_tiles(z: int, lat: float, lon: float, span: int = 3) -> list[tuple[int, int]]:
+    n = 2**z
+    cx = int((lon + 180.0) / 360.0 * n) % n
+    lat_radians = np.deg2rad(lat)
+    cy = int((1.0 - np.arcsinh(np.tan(lat_radians)) / np.pi) / 2.0 * n)
+    half = span // 2
+    return sorted(
+        {
+            ((cx + dx) % n, min(max(cy + dy, 0), n - 1))
+            for dx in range(-half, half + 1)
+            for dy in range(-half, half + 1)
+        }
+    )
+
+
+def _png_level9(rgba: np.ndarray) -> bytes:
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(rgba), "RGBA").save(
+        buffer, format="PNG", compress_level=9
+    )
+    return buffer.getvalue()
+
+
+def _decode(data_id: str, rgba: np.ndarray) -> np.ndarray:
+    if data_id == WIND_UV_ID:
+        u, v = WIND_UV_CODEC.decode(rgba)
+        return np.hypot(u, v)
+    return SCALAR_DATA_CODECS[data_id].decode(rgba)
+
+
+def _data_tile_case(
+    grid: ECMWFGrid,
+    source: NWPChain,
+    frames: dict,
+    data_id: str,
+    timestamp: int,
+    z: int,
+    anchor: tuple[str, float, float],
+    iterations: int,
+) -> dict:
+    name, lat, lon = anchor
+    tiles = _anchor_tiles(z, lat, lon)
+    sample = lambda x, y: sample_weather_data_tile(grid, frames, data_id, timestamp, z, x, y)
+
+    clear_sampling_plan_cache()
+    cold_ms = []
+    for x, y in tiles:
+        rgba, elapsed = _timed(lambda: sample(x, y))
+        _body, encode_ms = _timed(lambda: encode_data_png(rgba))
+        cold_ms.append(elapsed + encode_ms)
+    sample_ms, encode_ms, level6, level9, level9_ms = [], [], [], [], []
+    for _ in range(max(iterations, 1)):
+        for x, y in tiles:
+            rgba, elapsed = _timed(lambda: sample(x, y))
+            sample_ms.append(elapsed)
+            body, elapsed = _timed(lambda: encode_data_png(rgba))
+            encode_ms.append(elapsed)
+    for x, y in tiles:
+        rgba = sample(x, y)
+        level6.append(len(encode_data_png(rgba)))
+        body9, elapsed = _timed(lambda: _png_level9(rgba))
+        level9.append(len(body9))
+        level9_ms.append(elapsed)
+
+    palette_bytes: list[int] = []
+    palette_id = DATA_PALETTES.get(data_id)
+    if palette_id is not None:
+        field = SCALAR_DATA_CODECS[data_id].field
+        for x, y in tiles:
+            palette_bytes.append(
+                len(
+                    render_scalar_weather_tile(
+                        source=source,
+                        field=field,
+                        palette=WEATHER_PALETTES[palette_id],
+                        timestamp=timestamp,
+                        z=z,
+                        x=x,
+                        y=y,
+                        tile_size=256,
+                        fmt="png",
+                    )
+                )
+            )
+    warm_total = [a + b for a, b in zip(sample_ms, encode_ms)]
+    return {
+        "kind": "tile",
+        "field": data_id,
+        "anchor": name,
+        "z": z,
+        "tiles": len(tiles),
+        "mean_bytes": round(statistics.fmean(level6)),
+        "mean_bytes_level9": round(statistics.fmean(level9)),
+        "mean_palette_png_bytes": (
+            round(statistics.fmean(palette_bytes)) if palette_bytes else None
+        ),
+        "cold_render_p50_ms": round(_percentile(cold_ms, 0.50), 3),
+        "warm_render_p50_ms": round(_percentile(warm_total, 0.50), 3),
+        "warm_render_p95_ms": round(_percentile(warm_total, 0.95), 3),
+        "warm_sample_p50_ms": round(_percentile(sample_ms, 0.50), 3),
+        "warm_png_p50_ms": round(_percentile(encode_ms, 0.50), 3),
+        "png_level9_p50_ms": round(_percentile(level9_ms, 0.50), 3),
+    }
+
+
+def _data_global_case(
+    grid: ECMWFGrid,
+    frames: dict,
+    data_id: str,
+    timestamp: int,
+    iterations: int,
+) -> dict:
+    body, cold_ms, peak_mb = _measure_peak(
+        lambda: render_weather_data_global(grid, frames, data_id, timestamp)
+    )
+    warm = []
+    for _ in range(max(iterations // 2, 1)):
+        _value, elapsed = _timed(
+            lambda: render_weather_data_global(grid, frames, data_id, timestamp)
+        )
+        warm.append(elapsed)
+    rgba = sample_weather_data_global(grid, frames, data_id, timestamp)
+    return {
+        "kind": "global",
+        "field": data_id,
+        "bytes": len(body),
+        "bytes_level9": len(_png_level9(rgba)),
+        "cold_render_ms": round(cold_ms, 1),
+        "warm_render_p50_ms": round(_percentile(warm, 0.50), 1),
+        "peak_tracemalloc_mb": round(peak_mb, 1),
+    }
+
+
+def _bilinear_upsample(parent: np.ndarray, offset_x: int, offset_y: int, factor: int) -> np.ndarray:
+    """What a GPU does when it magnifies a parent tile block (texel centres)."""
+
+    size = parent.shape[0]
+    block = size // factor
+    centres = (np.arange(size, dtype=np.float64) + 0.5) / factor - 0.5
+    px = np.clip(offset_x * block + centres, 0, size - 1)
+    py = np.clip(offset_y * block + centres, 0, size - 1)
+    x0 = np.floor(px).astype(int)
+    y0 = np.floor(py).astype(int)
+    x1 = np.minimum(x0 + 1, size - 1)
+    y1 = np.minimum(y0 + 1, size - 1)
+    fx = (px - x0)[None, :]
+    fy = (py - y0)[:, None]
+    top = parent[np.ix_(y0, x0)] * (1 - fx) + parent[np.ix_(y0, x1)] * fx
+    bottom = parent[np.ix_(y1, x0)] * (1 - fx) + parent[np.ix_(y1, x1)] * fx
+    return top * (1 - fy) + bottom * fy
+
+
+def _overzoom_case(
+    grid: ECMWFGrid,
+    frames: dict,
+    data_id: str,
+    timestamp: int,
+    source_z: int,
+    anchor: tuple[str, float, float],
+    levels: int = 2,
+) -> dict:
+    """Error of client overzoom from ``source_z`` against exact deeper sampling."""
+
+    name, lat, lon = anchor
+    factor = 2**levels
+    target_z = source_z + levels
+    errors = []
+    for parent_x, parent_y in _anchor_tiles(source_z, lat, lon):
+        parent = _decode(
+            data_id,
+            sample_weather_data_tile(
+                grid, frames, data_id, timestamp, source_z, parent_x, parent_y
+            ),
+        ).astype(np.float64)
+        # Interior children only: their parent texels have neighbours inside
+        # the same parent tile, as a client stitching tiles would have.
+        for offset_y in range(1, factor - 1):
+            for offset_x in range(1, factor - 1):
+                exact = _decode(
+                    data_id,
+                    sample_weather_data_tile(
+                        grid,
+                        frames,
+                        data_id,
+                        timestamp,
+                        target_z,
+                        parent_x * factor + offset_x,
+                        parent_y * factor + offset_y,
+                    ),
+                ).astype(np.float64)
+                magnified = _bilinear_upsample(parent, offset_x, offset_y, factor)
+                difference = np.abs(magnified - exact)
+                errors.append(difference[np.isfinite(difference)])
+    flat = np.concatenate(errors)
+    return {
+        "kind": "overzoom",
+        "field": data_id,
+        "anchor": name,
+        "source_z": source_z,
+        "target_z": target_z,
+        "mean_abs_error": round(float(flat.mean()), 4),
+        "p99_abs_error": round(float(np.percentile(flat, 99)), 4),
+        "max_abs_error": round(float(flat.max()), 4),
+    }
+
+
+def _wind_range(frames: dict) -> dict:
+    largest = 0.0
+    clipped = 0
+    total = 0
+    for frame in frames.values():
+        if not frame.has_field(WeatherField.WIND_U_10M):
+            continue
+        from librewxr.data.weather_fields import decode_field
+
+        u = decode_field(WeatherField.WIND_U_10M, frame.field(WeatherField.WIND_U_10M))
+        v = decode_field(WeatherField.WIND_V_10M, frame.field(WeatherField.WIND_V_10M))
+        component = np.maximum(np.abs(u), np.abs(v))
+        largest = max(largest, float(np.nanmax(component)))
+        clipped += int(np.count_nonzero(component > WIND_UV_CODEC.limit))
+        total += int(component.size)
+    return {
+        "max_abs_component_ms": round(largest, 2),
+        "wind_uv_limit_ms": WIND_UV_CODEC.limit,
+        "clipped_fraction": clipped / total if total else 0.0,
+    }
+
+
+def run_data_benchmark(
+    iterations: int,
+    native_render: str = "auto",
+    fields_dir: Path | None = None,
+) -> dict:
+    settings.native_render = native_render
+    if fields_dir is not None:
+        grid, source, timestamp = _build_real_source(fields_dir)
+    else:
+        grid, source = _build_source()
+        timestamp = T0
+    frames = dict(grid._timesteps)
+    cases: list[dict] = []
+    started = time.time()
+    try:
+        for data_id in WEATHER_DATA_IDS:
+            for anchor in DATA_ANCHORS:
+                for z in DATA_ZOOMS:
+                    cases.append(
+                        _data_tile_case(
+                            grid, source, frames, data_id, timestamp, z, anchor, iterations
+                        )
+                    )
+                for source_z in OVERZOOM_SOURCES:
+                    cases.append(
+                        _overzoom_case(grid, frames, data_id, timestamp, source_z, anchor)
+                    )
+            cases.append(_data_global_case(grid, frames, data_id, timestamp, iterations))
+    finally:
+        import asyncio
+
+        asyncio.run(grid.close())
+        clear_sampling_plan_cache()
+        _set_geometry(_PRODUCTION_GEOMETRY)
+    return {
+        "schema_version": 1,
+        "mode": "data",
+        "fixture": "ifs" if fields_dir is not None else "synthetic",
+        "reference_time": grid._reference_time,
+        "timestamp": timestamp,
+        "iterations": iterations,
+        "native_render": native_render,
+        "active_implementation": active_implementation(),
+        "native_available": native_available(),
+        "wind": _wind_range(frames),
+        "case_count": len(cases),
+        "elapsed_seconds": round(time.time() - started, 3),
+        "cases": cases,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=5)
@@ -347,9 +711,18 @@ def main() -> None:
         choices=("auto", "on", "off"),
         default="auto",
     )
+    parser.add_argument("--mode", choices=("palette", "data"), default="palette")
+    parser.add_argument(
+        "--fields-dir",
+        type=Path,
+        help="data mode: real encoded IFS arrays <timestamp>_<field>.npy",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    result = run_benchmark(args.iterations, args.parallel, args.native_render)
+    if args.mode == "data":
+        result = run_data_benchmark(args.iterations, args.native_render, args.fields_dir)
+    else:
+        result = run_benchmark(args.iterations, args.parallel, args.native_render)
     encoded = json.dumps(result, indent=2, sort_keys=True)
     if args.output is not None:
         args.output.write_text(encoded + "\n", encoding="utf-8")
