@@ -231,3 +231,153 @@ above).
   `map.js` grows by 74 bytes.
 - FPS is still rAF pacing in the desktop browser pane, not the DevTools
   Performance panel.
+
+## After stage 3
+
+Measured 4 December 2026 (06:30–08:20 UTC). Site branch
+`feature/weather-data-tiles` with the stage 3 WebGL client (539530fa, 9211b1f7, 32f6c4d9, 27e07680); LibreWXR from this
+fork's branch `feature/weather-data-tiles` (fdc892a), IFS run
+`2026-12-04T00:00:00Z`, data format v1, data tiles z0–6 (256 px), global
+texture 1440×720 for z0–2, 26 hourly steps.
+
+| Item | Stage 0/1 | Stage 3 |
+| --- | --- | --- |
+| Request path | browser → local site proxy → SSH tunnel → VPS LibreWXR | browser → local site proxy → LibreWXR on the Mac (the VPS has no `/v2/weather/data/…` yet) |
+| Map canvas | 814×610 CSS px | 1144×858 CSS px (the embedded map is wider in the current layout; ≈ 2× the area) |
+| Network estimate | as reported | `navigator.connection.effectiveType` pinned to `4g` (the pane flips between 3g and 4g; 3g turns the warm-up off) |
+| Scalar rendering | palette WebP tiles in three raster slots | MapLibre custom layer, numeric tiles decoded in a worker |
+
+The worker's downloads are not in the page's Resource Timing, so the probe
+reads `downloads` / `downloadedBytes` from the layer's stats; "page tiles"
+counts palette tiles the page itself requested (0 everywhere: the rasters are
+not used while the GL layer draws).
+
+What changed in the site:
+
+- Scalar fields draw through a MapLibre custom layer in the same WebGL
+  context. Values are decoded from uint16 tiles (NEAREST + bilinear in the
+  shader), coloured with a 1D palette texture from metadata, and mixed between
+  two native steps; the slider is continuous.
+- A worker downloads and decodes the tiles: the shown bracket and ±2 steps are
+  decoded (±1 on phones), further steps stay compressed in the worker within
+  32 MB (8 MB on phones, none with Save-Data or 2g/3g). When a view needs more
+  than 20 tiles below zoom 4, one global texture per step is used instead.
+- Wind speed draws particles with fading trails on ping-pong framebuffers.
+- The hover value comes from the decoded data; `point.json` only where no
+  data is loaded.
+- 410 re-reads metadata, 503 waits for `Retry-After`. WebGL errors fall back
+  to the palette rasters.
+
+### Step change (temperature, map zoom 7.5)
+
+Two fresh areas (Venezuela at 60° W 6° N and 66° W 7° N), the same six
+actions as before.
+
+| Action | Stage 0: complete | Stage 1: complete | Stage 3: drawn | Stage 3: network |
+| --- | --- | --- | --- | --- |
+| Jump to a step outside ±2 | 158–400 ms (empty cross-fade at 29–43 ms) | 211–545 ms | 22–24 ms | 0 |
+| +1 | 5–9 ms | 7–8 ms | 22–24 ms | 0 |
+| +1 again | 5–9 ms | 8–10 ms | 22–24 ms | 0 |
+| −1 | 5–8 ms | 20–22 ms | 22–24 ms | 0 |
+| −3 | 166–350 ms | 32–35 ms | 22–24 ms | 0 |
+| Prefetch after the view settles | none | ±2 steps at map idle | 1.4 s, all 26 steps | 104 tiles, ≈ 1.9 MB |
+
+"Drawn" is the first animation frame whose draws all use the step's own tiles
+(the probe's `exact`), one or two frames after the input event. Every step is
+decoded or warm before the user asks for it.
+
+Continuous scrub (slider 0 → 25 → 0 by 0.05 step per frame): 1001 frames,
+75 fps, p95 and max frame 14 ms, 501 distinct positions drawn, 0 downloads.
+
+### Low zoom
+
+| | Stage 0 | Stage 1 | Stage 3 |
+| --- | --- | --- | --- |
+| Map zoom 3 (globe), step outside the prefetch | 547–663 ms, empty cross-fade | 569 ms | — (all steps prefetched) |
+| Map zoom 3, step change | — | 67–96 ms inside the prefetch | 16–25 ms, far jump 70–98 ms (decode of a compressed step), 0 network |
+| Prefetch after the view settles | none | 110–146 requests, 15.5–15.8 MB, 10–11 steps | 26 requests, 17.8 MB, **all 26 steps**, 1.75 s |
+| Map zoom 1.5 afterwards | — | — | 0 requests (same global texture) |
+
+Before the 20-tile rule, map zoom 3 over Australia used 24 z4 data tiles:
+233 requests and 7.8 MB covered only ≈ 10 steps, so a full timeline would
+have cost ≈ 21 MB. One global texture per step is cheaper and covers every
+zoom ≤ 2 as well.
+
+### Pan and zoom (temperature, 60° N 40° E, map zoom 7.5)
+
+| Action | Before: shown step complete | Stage 3: drawn | Stage 3: settled | Stage 3: network |
+| --- | --- | --- | --- | --- |
+| Pan 400 px | 172–226 ms (stage 0) | 11–61 ms | 412–463 ms | 0, 26 tiles (289 KB), 0 |
+| Zoom +1 (8.5, 9.5) | 571–600 ms (stage 0) | 10 ms | — | 0 (data tiles stop at z6; the same tiles are magnified) |
+| Zoom −3 (6.5) | 453–919 ms (stage 1) | 87 ms | 894 ms | 156 tiles, 1.9 MB (9 tiles × 26 steps, incl. warm-up) |
+
+### Playback (12 s, map zoom 7.5, 650 ms per step)
+
+| Layer | FPS (rAF) | Map renders/s | p95 / max frame | Frames > 50 ms | Steps shown | Network |
+| --- | --- | --- | --- | --- | --- | --- |
+| Temperature (Spain), stage 1 | 75 | — | 14 / 27 ms | 0 | 18 | 227 requests, 2108 KB |
+| Temperature (Spain), stage 3 | 75 | 75 | 14 / 54 ms | 1 | 18 | 0 |
+| Wind (+ vectors), stage 1 | 75 | — | 14 / 15 ms | 0 | 18 | 226 requests, 2521 KB |
+| Wind with particles, stage 3 | 75 | 75 | 14 / 15 ms | 0 | 17 | 0 |
+
+The map now redraws every frame during playback (time is interpolated between
+steps); the pane's 75 Hz ceiling still holds, with one 54 ms frame in the
+temperature run.
+
+### Hover, field and theme
+
+| Action | Before | Stage 3 |
+| --- | --- | --- |
+| Value under the cursor | 500 ms rest + `point.json` round trip | 0.4–1.0 ms in the same `pointermove`, 0 `point.json` |
+| Switch to wind speed | palette tiles for the new layer | shown 72 ms, all tiles 111 ms, warm-up done 1.2 s; 208 tiles, 3.7 MB (speed + vectors for particles, all steps) |
+| Switch to dewpoint | palette tiles for the new layer | shown 57 ms; warm-up done 0.76 s; 104 tiles, 2.0 MB |
+| Back to temperature | palette tiles again (HTTP cache) | 9 ms, 0 network |
+| Theme switch | the wind layer redraws its rasters | 0 network |
+| Unit switch | — | 0 data tiles (the radar catalog `weather-maps.json` is re-read, as before) |
+
+### Bytes per screen (1144×858 view, numeric tiles)
+
+| Map zoom | Tiles | Per step | All 26 steps | Stage 0 palette per step (814×610) |
+| --- | --- | --- | --- | --- |
+| 7.5 | 4 (z6) | ≈ 75 KB | 1.9 MB | 91 KB |
+| 5 | 35 (z6) | ≈ 630 KB | 16.3 MB | 344 KB |
+| 3 (globe) | global | ≈ 680 KB | 17.8 MB | 1404 KB |
+| 1.5 (globe) | global (shared with z3) | 0 after z3 | 0 after z3 | 1603 KB |
+
+Lossless uint16 tiles weigh more than lossy palette WebP for the same pixels
+(map zoom 5), but one download serves every palette, unit, theme and hover,
+and at low zoom the global texture halves the full timeline (≈ 35–40 MB in
+palette tiles before).
+
+### Mobile (375×812 emulation, DPR 2, coarse pointer)
+
+Small-device budgets apply (±1 step, 8 MB compressed warm-up, 20 MB decoded).
+The map pixel ratio is capped at 1.5 (canvas 523×727 device px for a 349×485
+CSS px map). Wind with particles: 75 fps, p95 14.3 ms, max 14.4 ms. The pane
+emulates the viewport and touch, not a phone CPU or GPU: the 30–45 fps target
+on mid-range Android remains to be checked on a device.
+
+### Lifecycle checks
+
+- A forced WebGL error in `render` removes the layer, closes the worker and
+  shows the palette rasters for the same step; the slider snaps back to
+  native steps.
+- Changing city on the same map keeps the layer and its data (0 new requests
+  for overlapping tiles).
+- Leaving the map page removes the layer, terminates the worker and frees the
+  GL resources; returning draws the field again.
+- The worker test covers `Retry-After` on 503, 410 reporting and download
+  counters (`scripts/test_map_weather_data.mjs` in the site).
+
+### Assumptions recorded in stage 3
+
+- Measured against LibreWXR on the Mac (no SSH tunnel): absolute latencies
+  are lower than through the VPS; request counts and bytes are not.
+- `effectiveType` was pinned to `4g` during the measurements; with the pane's
+  real 3g estimate the warm-up is off and only ±2 steps are decoded.
+- The time label and the pinned value stay on the nearest native step; only
+  the picture is interpolated.
+- Particles replace the server's wind arrows; with `prefers-reduced-motion`
+  the raster arrows stay.
+- FPS is rAF pacing in the desktop browser pane (75 Hz ceiling), not the
+  DevTools Performance panel.
