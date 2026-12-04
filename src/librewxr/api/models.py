@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Joshua Kimsey
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AlertProperties(BaseModel):
@@ -140,6 +140,41 @@ class WeatherFieldInfo(BaseModel):
     palette_ids: list[str]
 
 
+class WeatherDataFieldEncoding(BaseModel):
+    """How to turn one numeric data tile's RGBA bytes into physical values."""
+
+    id: str
+    unit: str
+    kind: Literal["scalar", "vector"]
+    # "uint16-rg": physical = (R * 256 + G - bias) * scale + offset
+    # "int8-rg":   u = (R - bias) * scale, v = (G - bias) * scale
+    encoding: Literal["uint16-rg", "int8-rg"]
+    scale: float
+    offset: float
+    bias: int
+    minimum: float
+    maximum: float
+    nodata: Literal["alpha-zero"] = "alpha-zero"
+    components: list[str] = Field(default_factory=list)
+
+
+class WeatherDataGlobalTexture(BaseModel):
+    """One equirectangular image per field and valid time for low zooms."""
+
+    url_template: str
+    projection: Literal["equirectangular"] = "equirectangular"
+    width: int
+    height: int
+    pixel_size: float
+    west: float
+    north: float
+    east: float
+    south: float
+    # Texel centres sit at cell centres: lon = west + (col + 0.5) * pixel_size.
+    pixel_registration: Literal["area"] = "area"
+    max_zoom: int
+
+
 class WeatherMetadataResponse(BaseModel):
     active_model_run: str | None
     model_version: str
@@ -157,6 +192,16 @@ class WeatherMetadataResponse(BaseModel):
     formats: list[str]
     min_zoom: int
     max_zoom: int
+    # Numeric data tiles (additive; see docs/global-weather-fields.md).
+    data_format_version: int | None = None
+    data_run: str | None = None
+    data_url_template: str | None = None
+    data_tile_size: int | None = None
+    data_min_zoom: int | None = None
+    data_max_zoom: int | None = None
+    data_timestamps: list[int] = Field(default_factory=list)
+    data_fields: list[WeatherDataFieldEncoding] = Field(default_factory=list)
+    data_global: WeatherDataGlobalTexture | None = None
 
 
 class WeatherPointResponse(BaseModel):
