@@ -197,8 +197,13 @@ async def build_point_nowcast(
     future_minutes: int,
     noise_floor_dbz: float,
     fetch_interval: int,
+    fetch_lag: int = 0,
 ) -> dict:
-    """Build a bounded observed + forecast radar series for one point."""
+    """Build a bounded observed + forecast radar series for one point.
+
+    ``fetch_lag`` (``settings.fetch_lag``) delays every newest frame by that
+    many seconds, so it widens the ``stale`` threshold by the same amount.
+    """
 
     timestamps = await frame_store.get_timestamps() if frame_store is not None else []
     if not timestamps:
@@ -280,7 +285,10 @@ async def build_point_nowcast(
         "noise_floor_dbz": noise_floor_dbz,
         "latest_observation_time": latest_observation,
         "latest_age_seconds": latest_age_seconds,
-        "stale": latest_age_seconds is None or latest_age_seconds > max(fetch_interval * 2, 600),
+        "stale": (
+            latest_age_seconds is None
+            or latest_age_seconds > max(fetch_interval * 2, 600) + fetch_lag
+        ),
         "history_minutes_available": max(history_offsets, default=0),
         "forecast_minutes_available": max(forecast_offsets, default=0),
         "source": _source_payload(region, lat, frames),

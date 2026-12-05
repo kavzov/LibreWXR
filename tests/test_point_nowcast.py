@@ -303,3 +303,30 @@ def test_station_cell_distance_dry_wet_and_subpixel() -> None:
     missing = sample_neighborhood(region, 5.0, 5.0, 0.5, grid, 10.0)
     assert missing.coverage == "out_of_range"
     assert missing.sample_cell_distance_km is None
+
+
+@pytest.mark.parametrize(("lag", "stale"), [(0, True), (320, False)])
+def test_stale_threshold_includes_the_fetch_lag(monkeypatch, lag, stale) -> None:
+    """``fetch_lag`` delays every newest frame, so a 700 s old observation
+    is stale without a lag and fresh with a 320 s lag."""
+    _enable_test_region(monkeypatch)
+    latest = int(time.time() // 300) * 300
+    observed, nowcast = _stores(latest)
+    monkeypatch.setattr(
+        "librewxr.data.point_nowcast.time.time", lambda: float(latest + 700),
+    )
+    result = asyncio.run(build_point_nowcast(
+        frame_store=observed,
+        nowcast_store=nowcast,
+        enabled_regions=["TEST_POINT"],
+        lat=0.05,
+        lon=0.05,
+        radius_km=1.2,
+        past_minutes=30,
+        future_minutes=60,
+        noise_floor_dbz=10.0,
+        fetch_interval=300,
+        fetch_lag=lag,
+    ))
+    assert result["latest_age_seconds"] == 700
+    assert result["stale"] is stale

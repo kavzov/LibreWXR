@@ -70,6 +70,14 @@ class Settings(BaseSettings):
     ssl_certfile: str | None = None
     ssl_keyfile: str | None = None
     fetch_interval: int = 600  # seconds between fetches (10 min = radar frame cadence)
+    # Seconds after a slot's nominal time at which the cycle that fetches
+    # it starts (LIBREWXR_FETCH_LAG).  0 fetches slot T at T: a source that
+    # publishes later is filled from its previous slot, so the newest frame
+    # duplicates the one before it until the next cycle.  Set it above the
+    # publication delay of the sources that matter (OPERA: 262-310 s) to
+    # label the newest frame only with data that exists.  Every region's
+    # newest frame then appears ``fetch_lag`` seconds later.
+    fetch_lag: int = Field(default=0, ge=0, le=3600)
     max_frames: int = 12
     # Additional past frames kept renderable but omitted from public metadata.
     # This lets clients finish requests from a catalog fetched immediately

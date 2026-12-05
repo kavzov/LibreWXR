@@ -123,10 +123,12 @@ def _history_seconds() -> int:
     intervals back), plus the match tolerance and one extra scan interval
     so an older-neighbour fallback for the oldest frame is never evicted.
     Used by startup rehydration so a restart re-opens exactly the window a
-    fetch pass would keep.
+    fetch pass would keep.  ``fetch_lag`` moves every slot that much
+    further back, so it widens the window by the same amount.
     """
     return (
         settings.max_frames * settings.fetch_interval
+        + settings.fetch_lag
         + settings.rrqpe_match_tolerance_seconds
         + SCAN_INTERVAL_SECONDS
     )

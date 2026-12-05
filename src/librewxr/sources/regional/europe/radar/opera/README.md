@@ -23,7 +23,11 @@ no per-country directory.
 ## Cadence & latency
 
 - Native cadence: **5 min**.
-- Files publish with ~5–10 min delay. At each timestamp the source tries
+- Files publish with ~5–10 min delay (2026-12-05: DBZH 262–310 s after the
+  slot, median 267 s). With the fetch cycle on the slot boundary
+  (`LIBREWXR_FETCH_LAG=0`), the newest frame is always the previous slot
+  carried forward; `LIBREWXR_FETCH_LAG=320` at a 300 s interval fetches
+  each slot once it is published. At each timestamp the source tries
   the primary and then the backup before walking back up to 3 older slots
   (`_MAX_FALLBACK_STEPS = 3`). Missing files, server/transport errors and
   invalid products allow failover. There are at most eight URL attempts,

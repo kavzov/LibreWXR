@@ -2233,6 +2233,7 @@ async def radar_point_nowcast(
             future_minutes=future_minutes,
             noise_floor_dbz=settings.noise_floor_dbz,
             fetch_interval=settings.fetch_interval,
+            fetch_lag=settings.fetch_lag,
         )
     except LookupError as exc:
         raise HTTPException(

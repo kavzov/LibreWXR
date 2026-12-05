@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from librewxr.config import settings
+from librewxr.data import fetch_slots
 from librewxr.data.regions import RegionDef
 
 from .grid import RRQPEGrid, SCAN_INTERVAL_SECONDS
@@ -47,14 +48,19 @@ class RRQPESource:
     ) -> np.ndarray | None:
         """Serve the constant-shift scan for the frame ``minutes_ago`` back.
 
-        The newest-slot request (``minutes_ago == 0``) triggers the
-        scan-store refresh for this cycle first, so newly published
-        scans become available before any slot is matched.
+        The newest-slot request (``minutes_ago == 0``, or the lagged
+        newest slot when ``fetch_lag`` is set) triggers the scan-store
+        refresh for this cycle first, so newly published scans become
+        available before any slot is matched.
         """
-        if minutes_ago == 0:
+        now = time.time()
+        newest = fetch_slots.newest_minutes_ago(
+            now, settings.fetch_interval, settings.fetch_lag,
+        )
+        if minutes_ago <= newest:
             await self._refresh_scans()
         now_aligned = (
-            int(time.time()) // settings.fetch_interval
+            int(now) // settings.fetch_interval
         ) * settings.fetch_interval
         target_ts = now_aligned - minutes_ago * 60
         return self._serve(region, target_ts)
@@ -78,6 +84,7 @@ class RRQPESource:
         """
         history = (
             settings.max_frames * settings.fetch_interval
+            + settings.fetch_lag
             + settings.rrqpe_match_tolerance_seconds
             + SCAN_INTERVAL_SECONDS
         )
