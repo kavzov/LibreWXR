@@ -28,6 +28,9 @@ from librewxr.api.models import (
     LightningResponse,
     RadarData,
     RadarAnimationData,
+    RadarDataFrame,
+    RadarDataTiles,
+    RadarDataValue,
     RadarMotionData,
     RadarPointNowcastResponse,
     RadarTimestamp,
@@ -57,6 +60,7 @@ from librewxr.data.alerts_store import ensure_valid_polygon
 from librewxr.data.pagecache import coord_pagecache_prime_stats
 from librewxr.data.point_nowcast import build_point_nowcast
 from librewxr.data.lightning_store import LightningStore
+from librewxr.data.nwp_source import NWPChain
 from librewxr.data.store import FrameStore
 from librewxr.data.weather_fields import WeatherField, field_spec
 from librewxr.data.worker_pulse import (
@@ -72,6 +76,7 @@ from librewxr.tiles.cache import CachedRender, TileCache
 from librewxr.tiles.coordinates import (
     coord_cache_bytes,
     coord_cache_stats,
+    overlapping_regions,
     tile_bounds,
     window_origin,
 )
@@ -92,6 +97,27 @@ from librewxr.tiles.motion_renderer import (
     MOTION_VECTOR_OFFSET,
     MOTION_VECTOR_SCALE,
     render_motion_tile,
+)
+from librewxr.tiles.radar_data import (
+    RADAR_DATA_DBZ_OFFSET,
+    RADAR_DATA_DBZ_SCALE,
+    RADAR_DATA_FLAGS,
+    RADAR_DATA_FORMAT_VERSION,
+    RADAR_DATA_MAX_ZOOM,
+    RADAR_DATA_MIN_ZOOM,
+    RADAR_DATA_SCHEMES,
+    RADAR_DATA_TILE_SIZE,
+    constant_radar_data_png,
+    chain_model_token,
+    model_token,
+    nowcast_frame_token,
+    parse_frame_token,
+    past_frame_token,
+    past_model_token,
+    radar_palette_revision,
+    radar_provenance,
+    render_radar_data_tile,
+    render_radar_palette,
 )
 from librewxr.tiles.request_tracker import RENDER_STAGE_NAMES, TileRequestTracker
 from librewxr.tiles.render_queue import BoundedRenderQueue
@@ -1544,6 +1570,363 @@ async def weather_data_global(
     )
 
 
+# ---------------------------------------------------------------------------
+# Numeric radar data tiles (docs/web-integration-guide.md)
+# ---------------------------------------------------------------------------
+
+_RADAR_DATA_PREFIX = f"/v2/radar/data/v{RADAR_DATA_FORMAT_VERSION}"
+# Workers poll state.json every few seconds; a short retry is enough.
+_RADAR_DATA_RETRY_AFTER_SECONDS = 5
+_RADAR_PALETTE_REVISION_RE = re.compile(r"^[0-9a-f]{8}$")
+_RADAR_SCHEME_RE = re.compile(r"^\d{1,2}$")
+
+
+async def _radar_data_frames() -> dict[int, RadarDataFrame]:
+    """Every radar frame this worker can render, with its content token.
+
+    Past frames come from the FrameStore, nowcast frames from the
+    NowcastStore once it knows the observation it was extrapolated from
+    (slots at or before the newest past frame are dropped, as in
+    ``radar.nowcast``). Animation midpoints have no data tiles.
+    """
+
+    if frame_store is None:
+        return {}
+    timestamps = sorted(await frame_store.get_timestamps())
+    versions = await frame_store.get_frame_versions()
+    # Pins count only where this worker can draw from them (IFS in the
+    # chain); otherwise token and tile would name different models.
+    get_models = getattr(frame_store, "get_frame_models", None)
+    pins = await get_models() if get_models is not None and _ifs_pinnable() else {}
+    live_ifs = model_token(_weather_model_version())
+    # Past frames keep the IFS fill pinned when they were first built, so
+    # an IFS update leaves their tokens alone; regional models are not
+    # pinned and join the token live (docs/radar-data-tiles.md).
+    regional = _unpinned_nwp_sources()
+    frames = {}
+    for ts in timestamps:
+        pin = pins.get(ts)
+        model = past_model_token(pin.token if pin is not None else live_ifs, regional)
+        frames[ts] = RadarDataFrame(
+            time=ts,
+            frame=past_frame_token(ts, versions.get(ts, 0), model),
+            period="past",
+        )
+    anchor = getattr(nowcast_store, "anchor", None) if nowcast_store is not None else None
+    if anchor is not None:
+        latest_past = timestamps[-1] if timestamps else None
+        # A nowcast blends into every model of the chain, not just IFS.
+        chain_model = chain_model_token(getattr(nwp_chain, "sources", None) or ())
+        for ts in await nowcast_store.get_timestamps():
+            if latest_past is not None and ts <= latest_past:
+                continue
+            frames[ts] = RadarDataFrame(
+                time=ts,
+                frame=nowcast_frame_token(ts, anchor[0], anchor[1], chain_model),
+                period="nowcast",
+            )
+    return frames
+
+
+def _unpinned_nwp_sources() -> list:
+    """NWP chain members other than IFS (none in production today)."""
+
+    return [
+        source for source in (getattr(nwp_chain, "sources", None) or ())
+        if source is not ecmwf_grid
+    ]
+
+
+def _ifs_pinnable() -> bool:
+    return (
+        ecmwf_grid is not None
+        and hasattr(ecmwf_grid, "pinned_view")
+        and any(source is ecmwf_grid for source in (getattr(nwp_chain, "sources", None) or ()))
+    )
+
+
+def _pinned_nwp_chain(frame):
+    """The NWP chain with IFS replaced by the frame's pinned copy, or None.
+
+    None when the frame has no pin (it renders from the live chain, and
+    its token names the live IFS). Regional members stay live.
+    """
+
+    pin = getattr(frame, "model", None)
+    if pin is None or not _ifs_pinnable():
+        return None
+    sources = list(nwp_chain.sources)
+    try:
+        view = ecmwf_grid.pinned_view(pin.source_time, pin.precip, pin.snow)
+    except ValueError as exc:
+        # Only after an IFS grid change: the token names the pin, so the
+        # live model must not be drawn under it. The frame ages out.
+        logger.warning("Radar frame %s: pinned IFS copy unusable: %s", frame.timestamp, exc)
+        raise _WeatherDataError(
+            503, f"Radar frame {frame.timestamp}: pinned model does not fit the grid",
+        ) from exc
+    return NWPChain([view if source is ecmwf_grid else source for source in sources])
+
+
+async def _radar_data_tiles() -> RadarDataTiles:
+    frames = await _radar_data_frames()
+    return RadarDataTiles(
+        format_version=RADAR_DATA_FORMAT_VERSION,
+        url_template=f"{_RADAR_DATA_PREFIX}/{{frame}}/{{z}}/{{x}}/{{y}}.png",
+        palette_url_template=(
+            f"{_RADAR_DATA_PREFIX}/palette/{radar_palette_revision()}/{{scheme}}.png"
+        ),
+        tile_size=RADAR_DATA_TILE_SIZE,
+        min_zoom=RADAR_DATA_MIN_ZOOM,
+        max_zoom=RADAR_DATA_MAX_ZOOM,
+        value=RadarDataValue(
+            dbz_scale=RADAR_DATA_DBZ_SCALE,
+            dbz_offset=RADAR_DATA_DBZ_OFFSET,
+            noise_floor_dbz=settings.noise_floor_dbz,
+        ),
+        flags=dict(RADAR_DATA_FLAGS),
+        rrqpe_dbz_offset=settings.rrqpe_dbz_offset,
+        frames=[frames[ts] for ts in sorted(frames)],
+    )
+
+
+async def _radar_data_resolve(token: str) -> tuple[int, str]:
+    """Validate a frame token against this worker's frames.
+
+    Returns ``(timestamp, period)``. Malformed tokens and timestamps that
+    were never frames -> 404; content this worker has replaced (a merge, a
+    newer nowcast, a model update, an observation replacing a forecast) or
+    a frame that left the window -> 410; content this worker has not
+    loaded yet -> 503 with ``Retry-After``.
+    """
+
+    requested = parse_frame_token(token)
+    if requested is None:
+        raise _WeatherDataError(404, f"Malformed radar frame token: {token}")
+    frames = await _radar_data_frames()
+    current = frames.get(requested.time)
+    if current is None:
+        known = sorted(frames)
+        if known and requested.time < known[0]:
+            raise _WeatherDataError(
+                410, f"Radar frame {requested.time} left the window; reload metadata"
+            )
+        if not known or requested.time > known[-1]:
+            raise _WeatherDataError(
+                503, f"Radar frame {requested.time} is not loaded here yet",
+                _RADAR_DATA_RETRY_AFTER_SECONDS,
+            )
+        raise _WeatherDataError(404, f"No radar frame at {requested.time}")
+    if current.frame == token:
+        return requested.time, current.period
+    replaced = _WeatherDataError(
+        410, f"Radar frame {token} was replaced by {current.frame}; reload metadata"
+    )
+    not_yet = _WeatherDataError(
+        503, f"Radar frame {token} is not loaded here yet",
+        _RADAR_DATA_RETRY_AFTER_SECONDS,
+    )
+    if requested.period != current.period:
+        # An observation replaces a forecast slot, never the other way round.
+        raise replaced if requested.period == "nowcast" else not_yet
+    if requested.order < parse_frame_token(current.frame).order:
+        raise replaced
+    raise not_yet
+
+
+async def _radar_data_source(timestamp: int, period: str):
+    """The radar frame and nowcast blend weight behind a data tile."""
+
+    if period == "past":
+        frame = await frame_store.get_frame(timestamp)
+        blend = None
+    else:
+        frame, blend = await nowcast_store.get_frame(timestamp)
+    if frame is None:
+        raise _WeatherDataError(
+            503, f"Radar frame {timestamp} is being replaced",
+            _RADAR_DATA_RETRY_AFTER_SECONDS,
+        )
+    return frame, blend
+
+
+async def _radar_data_geometry(
+    timestamp: int, frame, nowcast_blend, z: int, x: int, y: int,
+    pinned_chain=None,
+):
+    """256 px smooth+snow geometry, shared with ``.../256/z/x/y/c/1_1`` tiles.
+
+    Same cache key and the same singleflight map as ``radar_tile``, so a
+    data tile and a palette tile of one frame never compute it twice. The
+    flight result keeps ``radar_tile``'s ``(geometry, ns, timings)`` shape.
+
+    A past frame with a pinned IFS copy (``pinned_chain``) is not shared:
+    its geometry is keyed by the pin and skips the precipitation mask,
+    which describes the live model.
+    """
+
+    size = RADAR_DATA_TILE_SIZE
+    chain, mask = nwp_chain, precip_mask
+    geom_key = (timestamp, z, x, y, size, True, True)
+    if pinned_chain is not None:
+        chain, mask = pinned_chain, None
+        geom_key += ("ifs-pin", frame.model.token, frame.model.source_time)
+    geom = tile_cache.get(geom_key) if tile_cache is not None else None
+    if geom is not None:
+        return geom
+    label = transparent_fast_path_label(
+        frame.regions, z, x, y, enabled_regions, chain, mask,
+        timestamp, nowcast_blend,
+    )
+    if label is not None:
+        geom = TileGeometry.transparent(size, fast_path=label)
+        if tile_cache is not None:
+            tile_cache.put(geom_key, geom)
+        return geom
+
+    async def _compute_once():
+        started = time.perf_counter_ns()
+
+        def _run():
+            return compute_tile_geometry(
+                frame_regions=frame.regions,
+                z=z, x=x, y=y,
+                tile_size=size,
+                smooth=True,
+                snow=True,
+                nwp_chain=chain,
+                enabled_regions=enabled_regions,
+                frame_timestamp=timestamp,
+                nowcast_blend=nowcast_blend,
+                precip_mask=mask,
+            )
+
+        if render_queue is not None:
+            async with render_queue:
+                computed = await asyncio.to_thread(_run)
+        else:
+            computed = await asyncio.to_thread(_run)
+        if tile_cache is not None:
+            tile_cache.put(geom_key, computed)
+        return computed, time.perf_counter_ns() - started, {}
+
+    result, _leader = await _singleflight(_geometry_flights, geom_key, _compute_once)
+    return result[0]
+
+
+@router.get(
+    _RADAR_DATA_PREFIX + "/palette/{revision}/{scheme}.png",
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def radar_data_palette(request: Request, revision: str, scheme: str) -> Response:
+    """256x2 colour table of one scheme: row 0 rain, row 1 snow."""
+
+    if not _RADAR_SCHEME_RE.match(scheme) or int(scheme) not in RADAR_DATA_SCHEMES:
+        return _WeatherDataError(404, f"Unknown colour scheme: {scheme}").response()
+    if revision != radar_palette_revision():
+        if _RADAR_PALETTE_REVISION_RE.match(revision):
+            return _WeatherDataError(
+                410, f"Palette revision {revision} was replaced; reload metadata"
+            ).response()
+        return _WeatherDataError(404, f"Malformed palette revision: {revision}").response()
+    body = render_radar_palette(int(scheme))
+    return conditional_response(
+        request=request,
+        body=body,
+        etag=compute_etag(body),
+        content_type="image/png",
+        max_age=_WEATHER_TILE_MAX_AGE,
+        extra_headers={"Cache-Control": _WEATHER_DATA_IMMUTABLE},
+    )
+
+
+@router.get(
+    _RADAR_DATA_PREFIX + "/{frame}/{z}/{x}/{y}.png",
+    responses={200: {"content": {"image/png": {}}}},
+)
+async def radar_data_tile(
+    request: Request,
+    frame: str,
+    z: int = Path(ge=0),
+    x: int = Path(ge=0),
+    y: int = Path(ge=0),
+) -> Response:
+    """Lossless reflectivity codes and flags of one radar frame version."""
+
+    try:
+        if z > RADAR_DATA_MAX_ZOOM:
+            raise _WeatherDataError(
+                404,
+                f"Zoom {z} exceeds radar data max zoom {RADAR_DATA_MAX_ZOOM}; "
+                "overzoom the parent tile",
+            )
+        if x >= 2**z or y >= 2**z:
+            raise _WeatherDataError(404, "Tile coordinates out of range")
+        timestamp, period = await _radar_data_resolve(frame)
+    except _WeatherDataError as exc:
+        return exc.response()
+
+    cache_key = ("radar-data", RADAR_DATA_FORMAT_VERSION, frame, z, x, y)
+    cached = tile_cache.get(cache_key) if tile_cache is not None else None
+    if isinstance(cached, CachedRender):
+        rendered = cached
+    else:
+        async def _render_once() -> CachedRender:
+            source, blend = await _radar_data_source(timestamp, period)
+            nowcast_blend = blend if period == "nowcast" else None
+            pinned_chain = _pinned_nwp_chain(source) if period == "past" else None
+            geom = await _radar_data_geometry(
+                timestamp, source, nowcast_blend, z, x, y, pinned_chain,
+            )
+            chain = pinned_chain if pinned_chain is not None else nwp_chain
+            has_nwp = chain is not None and chain.has_data()
+            names = tuple(
+                region.name
+                for region in overlapping_regions(z, x, y, enabled_regions)
+                if region.name in source.regions
+            )
+
+            def _encode() -> CachedRender:
+                if geom.is_transparent and has_nwp:
+                    data = constant_radar_data_png(True)
+                else:
+                    data = render_radar_data_tile(
+                        geom,
+                        radar_provenance(names, z, x, y),
+                        forecast=period == "nowcast",
+                        has_nwp=has_nwp,
+                    )
+                return CachedRender(data, compute_etag(data))
+
+            if present_executor is not None:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(present_executor, _encode)
+            else:
+                result = await asyncio.to_thread(_encode)
+            if tile_cache is not None:
+                tile_cache.put(cache_key, result)
+            return result
+
+        try:
+            rendered = await _weather_tile_singleflight(cache_key, _render_once)
+        except _WeatherDataError as exc:
+            return exc.response()
+        except Exception as exc:
+            logger.exception("Radar data render failed: %s", exc)
+            return _WeatherDataError(503, "Radar data rendering failed").response()
+    return conditional_response(
+        request=request,
+        body=rendered.data,
+        etag=rendered.etag,
+        content_type="image/png",
+        max_age=_WEATHER_TILE_MAX_AGE,
+        extra_headers={
+            "Cache-Control": _WEATHER_DATA_IMMUTABLE,
+            "X-Frame-Timestamp": str(timestamp),
+        },
+    )
+
+
 @router.get("/public/weather-maps.json")
 async def weather_maps() -> WeatherMapsResponse:
     """Rain Viewer-compatible metadata endpoint."""
@@ -1642,6 +2025,7 @@ async def weather_maps() -> WeatherMapsResponse:
                 vector_offset=MOTION_VECTOR_OFFSET,
                 max_interval_seconds=settings.fetch_interval,
             ),
+            data=await _radar_data_tiles(),
             colorSchemes=color_schemes,
         ),
         satellite=SatelliteData(infrared=infrared),

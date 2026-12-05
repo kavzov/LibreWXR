@@ -11,6 +11,7 @@ A tutorial for adding live weather radar to a website using LibreWXR. No prior e
   - [Global Weather Metadata](#global-weather-metadata)
   - [Global Weather Tile URL](#global-weather-tile-url)
   - [Tile URL Format](#tile-url-format)
+  - [Radar Data Tiles (WebGL)](#radar-data-tiles-webgl)
   - [Satellite Tile URL Format](#satellite-tile-url-format)
   - [Coverage Tile Endpoint](#coverage-tile-endpoint)
   - [Widgets and Single-Location Images](#widgets-and-single-location-images)
@@ -151,6 +152,7 @@ This is the starting point for any integration. It returns metadata about all av
 | `host` | The base URL of the server. Use this to construct full tile URLs. |
 | `radar.past` | Array of past (observed) radar frames, oldest first. |
 | `radar.nowcast` | Array of forecast frames, nearest future first. May be empty if nowcasting is disabled. |
+| `radar.data` | Numeric radar tiles for WebGL clients: frame tokens, URL templates and decoding. See [Radar Data Tiles](#radar-data-tiles-webgl). |
 | `radar.colorSchemes` | Array of available color schemes (`id` and `name`). Use for dynamically populating UI dropdowns. |
 | `satellite.infrared` | Array of GMGSI satellite frames, oldest first. Hourly cadence, up to 12 hours. May be empty if satellite is disabled or still loading. |
 | `time` | Unix timestamp (seconds) of the frame. |
@@ -322,6 +324,21 @@ http://localhost:8080/v2/radar/1700000400/256/5/8/12/7/1_0.png
 This requests a 256px PNG tile at zoom 5, column 8, row 12, using color scheme 7 (Rainbow @ Selex SI), with smoothing enabled and snow coloring disabled.
 
 **Latest-frame alias:** timestamp `0` is accepted in the `{timestamp}` slot as an alias for the newest frame - radar resolves it to the latest past radar frame and the satellite endpoint to the latest GMGSI timestamp, before any caching, so alias URLs key and cache exactly like the canonical ones. Every response (200 or 304) carries the resolved timestamp in the `X-Frame-Timestamp` response header: request e.g. `http://localhost:8080/v2/radar/0/256/5/8/12/7/1_0.png` and read the canonical timestamp from the header instead of polling the metadata endpoint. The alias works on radar tile URLs, lat/lon window URLs (e.g. `http://localhost:8080/v2/radar/0/256/7/52.52/13.405/2/1_1.png`), and satellite tiles.
+
+### Radar Data Tiles (WebGL)
+
+```text
+GET /v2/radar/data/v1/{frame}/{z}/{x}/{y}.png
+GET /v2/radar/data/v1/palette/{revision}/{scheme}.png
+```
+
+Lossless 256 px tiles of the reflectivity code behind the palette tiles
+(R = N0Q code, G = snow / satellite / model / nowcast flags, A = data or
+no data), plus the exact colour tables as 256 × 2 textures, for clients that
+interpolate and colour radar frames on the GPU. Take `{frame}` and the
+palette URL from `radar.data` in `/public/weather-maps.json`; every response
+is immutable. Byte layout, token rules, errors and deployment notes:
+[Radar data tiles](radar-data-tiles.md).
 
 ### Satellite Tile URL Format
 

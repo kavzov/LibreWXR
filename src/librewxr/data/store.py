@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from librewxr.data.memmap_guard import atomic_memmap_write
+from librewxr.data.pinned_model import PinnedModel, find_pinned_files, pin_file_stem
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,9 @@ class RadarFrame:
     regions: dict[str, np.ndarray] = field(default_factory=dict)
     # None means unknown provenance (e.g. a cache written by an older build).
     observed_at: dict[str, int | None] = field(default_factory=dict)
+    # IFS precipitation pinned when the frame was first built (radar data
+    # tiles render past frames from it); None until pinned or without IFS.
+    model: PinnedModel | None = None
 
     def observation_time(self, region: str) -> int | None:
         return self.observed_at.get(region, self.timestamp)
@@ -75,6 +79,11 @@ class FrameStore:
         # were deliberately kept.  Only populated while evict_grace_s > 0.
         self._evict_pending: dict[int, float] = {}
         self._lock = asyncio.Lock()
+        # Callable ``timestamp -> (token, source_time, precip, snow) | None``
+        # that copies the model fill for a new frame (see set_model_pinner).
+        self._model_pinner = None
+        # Shape of the pinned model grid (reopening a pin from disk needs it).
+        self._pin_shape: tuple[int, ...] | None = None
         if cache_dir is not None:
             self._memmap_dir = Path(cache_dir) / "radar"
             self._persistent = True
@@ -109,6 +118,90 @@ class FrameStore:
             data,
             what=f"radar frame {timestamp}/{region_name}",
         )
+
+    def set_model_pinner(self, pinner, shape: tuple[int, int]) -> None:
+        """Pin model precipitation to every frame (pipeline only).
+
+        ``pinner(timestamp)`` returns ``(token, source_time, precip, snow)``
+        for the model timestep nearest ``timestamp`` -- copies, not views of
+        the live model -- or ``None`` when no model is loaded.  Frames are
+        pinned by :meth:`pin_missing_models`, never re-pinned.  ``shape`` is
+        the model grid shape, used to reopen pins a previous run wrote.
+        """
+        self._model_pinner = pinner
+        self._pin_shape = tuple(shape)
+
+    def _pin_frame_model(self, timestamp: int) -> PinnedModel | None:
+        """Reopen this timestamp's pin from disk, or take and write a new one."""
+        shape = self._pin_shape
+        on_disk = find_pinned_files(self._memmap_dir, timestamp)
+        if on_disk is not None and shape is not None:
+            token, source_time, precip_path, snow_path = on_disk
+            size = int(np.prod(shape))
+
+            def reopen(path, dtype):
+                # A size mismatch (another grid) or a vanished file means the
+                # pin cannot be reused; a fresh one is taken below.
+                if path is None or path.stat().st_size != size:
+                    return None
+                return np.memmap(path, dtype=dtype, mode="r", shape=shape)
+
+            try:
+                precip = reopen(precip_path, np.uint8)
+                snow = reopen(snow_path, np.bool_)
+            except OSError:
+                precip = None
+            if precip is not None:
+                return PinnedModel(token, source_time, precip, snow)
+        pinner = self._model_pinner
+        if pinner is None:
+            return None
+        taken = pinner(timestamp)
+        if taken is None:
+            return None
+        token, source_time, precip, snow = taken
+        if tuple(precip.shape) != self._pin_shape:
+            raise ValueError(f"pinned model shape {precip.shape} != {self._pin_shape}")
+        stem = self._memmap_dir / pin_file_stem(timestamp, token, source_time)
+        precip_map = atomic_memmap_write(
+            Path(f"{stem}_precip.dat"), np.ascontiguousarray(precip, dtype=np.uint8),
+            what=f"pinned model {timestamp}/precip",
+        )
+        snow_map = None
+        if snow is not None:
+            snow_map = atomic_memmap_write(
+                Path(f"{stem}_snow.dat"), np.ascontiguousarray(snow, dtype=np.bool_),
+                what=f"pinned model {timestamp}/snow",
+            )
+        return PinnedModel(token, int(source_time), precip_map, snow_map)
+
+    async def pin_missing_models(self) -> int:
+        """Pin the model fill to every frame that has none yet.
+
+        Called by the pipeline just before every state snapshot, so each
+        published frame carries its pin (taken from the model run loaded
+        at that moment) and frames restored at startup get their pins back
+        from disk, or a first pin once the model has loaded.  Returns the
+        number of frames pinned.
+        """
+        if self._model_pinner is None:
+            return 0
+        async with self._lock:
+            pending = [f for f in self._frames if f.model is None]
+        pinned = 0
+        for frame in pending:
+            try:
+                model = await asyncio.to_thread(self._pin_frame_model, frame.timestamp)
+            except Exception:
+                logger.exception("Failed to pin model fill to frame %d", frame.timestamp)
+                continue
+            if model is None:
+                continue  # no model loaded yet; retried next cycle
+            async with self._lock:
+                if self._by_ts.get(frame.timestamp) is frame and frame.model is None:
+                    frame.model = model
+                    pinned += 1
+        return pinned
 
     def _cleanup_timestamp(self, timestamp: int) -> None:
         """Reclaim the memmap files of an evicted timestamp.
@@ -340,6 +433,11 @@ class FrameStore:
         async with self._lock:
             return dict(self._frame_versions)
 
+    async def get_frame_models(self) -> dict[int, PinnedModel | None]:
+        """Pinned model fill of every retained frame (None: not pinned)."""
+        async with self._lock:
+            return {f.timestamp: f.model for f in self._frames}
+
     async def get_region_keys(self) -> dict[int, set[str]]:
         """Return a mapping of timestamp -> set of region names present."""
         async with self._lock:
@@ -364,6 +462,8 @@ class FrameStore:
         for frame in self._frames:
             for arr in frame.regions.values():
                 total += arr.nbytes
+            if frame.model is not None:
+                total += frame.model.nbytes
         return total
 
     def __getstate__(self) -> dict:
@@ -394,6 +494,7 @@ class FrameStore:
                         ]
                         for name, arr in f.regions.items()
                     },
+                    **({} if f.model is None else {"model": _model_state(f.model)}),
                 }
                 for f in self._frames
             ],
@@ -460,6 +561,10 @@ class FrameStore:
             )
             missing = ""
             try:
+                model_info = f_info.get("model")
+                if model_info is not None:
+                    old_model = old_frame.model if old_frame is not None else None
+                    frame.model, missing = _reopen_model(model_info, memmap_dir, old_model)
                 for name, (basename, dtype_str, shape) in f_info["regions"].items():
                     missing = basename
                     old_arr = old_frame.regions.get(name) if old_frame is not None else None
@@ -531,3 +636,47 @@ class FrameStore:
         else:
             shutil.rmtree(self._memmap_dir, ignore_errors=True)
             logger.debug("Frame memmap directory cleaned up")
+
+
+def _model_state(model: PinnedModel) -> dict:
+    def descriptor(arr):
+        return [os.path.basename(str(arr.filename)), arr.dtype.str, list(arr.shape)]
+
+    return {
+        "token": model.token,
+        "source_time": model.source_time,
+        "precip": descriptor(model.precip),
+        "snow": None if model.snow is None else descriptor(model.snow),
+    }
+
+
+def _reopen_model(
+    info: dict, memmap_dir: Path, old: PinnedModel | None,
+) -> tuple[PinnedModel, str]:
+    """Reopen a frame's pinned model; reuse ``old`` when it is the same file.
+
+    Pin files are written once under a name that carries the model token
+    and are never rewritten, so an equal basename means equal content.
+    """
+    precip_basename = info["precip"][0]
+    if (
+        old is not None
+        and os.path.basename(str(old.precip.filename)) == precip_basename
+        and old.token == info["token"]
+    ):
+        return old, precip_basename
+
+    def reopen(descriptor):
+        basename, dtype_str, shape = descriptor
+        return np.memmap(
+            memmap_dir / basename, dtype=np.dtype(dtype_str), mode="r",
+            shape=tuple(shape),
+        )
+
+    snow_info = info.get("snow")
+    return PinnedModel(
+        token=info["token"],
+        source_time=int(info["source_time"]),
+        precip=reopen(info["precip"]),
+        snow=None if snow_info is None else reopen(snow_info),
+    ), precip_basename

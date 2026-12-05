@@ -95,11 +95,45 @@ class RadarMotionData(BaseModel):
     max_interval_seconds: int
 
 
+class RadarDataValue(BaseModel):
+    """How a radar data tile's R byte maps to reflectivity."""
+
+    # dBZ = R * dbz_scale + dbz_offset; R = 0 is dry (below the noise floor).
+    encoding: Literal["uint8-n0q"] = "uint8-n0q"
+    dbz_scale: float
+    dbz_offset: float
+    noise_floor_dbz: float
+
+
+class RadarDataFrame(BaseModel):
+    time: int
+    frame: str
+    period: Literal["past", "nowcast"]
+
+
+class RadarDataTiles(BaseModel):
+    """Numeric radar tiles (additive; see docs/radar-data-tiles.md)."""
+
+    format_version: int
+    url_template: str
+    palette_url_template: str
+    tile_size: int
+    min_zoom: int
+    max_zoom: int
+    value: RadarDataValue
+    flags: dict[str, int]
+    nodata: Literal["alpha-zero"] = "alpha-zero"
+    # Display calibration already applied to satellite (RRQPE) pixels.
+    rrqpe_dbz_offset: float
+    frames: list[RadarDataFrame]
+
+
 class RadarData(BaseModel):
     past: list[RadarTimestamp]
     nowcast: list[RadarTimestamp]
     animation: RadarAnimationData | None = None
     motion: RadarMotionData | None = None
+    data: RadarDataTiles | None = None
     colorSchemes: list[ColorScheme]
 
 
