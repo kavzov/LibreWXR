@@ -11,6 +11,10 @@ authors = [{ name = "Joshua Kimsey", email = "jkimsey@proton.me" }]
 maintainers = [{ name = "Igor Kavzov" }]
 dependencies = [
     "fastapi>=0.115",
+    # FastAPI 0.165 telemetry calls opentelemetry's get_logger() with
+    # positional arguments that opentelemetry-api 1.46.0 rejected (TypeError
+    # on every request); 1.46.1 accepts them again.
+    "opentelemetry-api!=1.46.0",
     "uvicorn[standard]>=0.34",
     "httpx>=0.28",
     "rich>=13.0",
