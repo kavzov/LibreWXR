@@ -611,6 +611,7 @@ LIBREWXR_WORKERS=8                              # render workers, ideally one pe
 | `LIBREWXR_DPC_ENABLED` | `true` | DPC Italian national radar composite |
 | `LIBREWXR_JMA_ENABLED` | `true` | JMA HRPN Japanese national radar composite |
 | `LIBREWXR_FETCH_INTERVAL` | `600` | Seconds between radar data fetches (10 min, clock-aligned) |
+| `LIBREWXR_FETCH_LAG` | `0` | Seconds after a slot's time at which its fetch cycle starts (e.g. `320` for OPERA at a 300 s interval) |
 | `LIBREWXR_MAX_FRAMES` | `12` | Radar frames in memory (2h at default 10-min cadence) |
 | `LIBREWXR_FRAME_GRACE_FRAMES` | `3` | Older renderable frames hidden from metadata (rollover grace window) |
 | **Regional NWP chain** | | |

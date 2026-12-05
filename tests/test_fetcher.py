@@ -875,6 +875,71 @@ class TestCarryForwardRefetch:
         assert (await store.get_frame(dropped_ts)).regions["TESTREG"][0, 0] == 111
 
 
+class TestFetchLag:
+    """``fetch_lag`` labels the newest frame with the slot whose cycle has
+    started, while sources keep ``minutes_ago`` from the wall-clock
+    boundary (OPERA publishes ~270 s late: without the lag the newest
+    frame is a carry of the previous slot)."""
+
+    @pytest.fixture
+    def small_region(self):
+        return RegionDef(
+            name="TESTREG",
+            west=0.0, east=3.2, south=0.0, north=3.2,
+            pixel_size=0.1, group="US",
+            grid_width=32, grid_height=32,
+        )
+
+    @pytest.mark.parametrize("lag_extra", [0, 20])
+    async def test_newest_slot_is_one_interval_back(
+        self, monkeypatch, small_region, lag_extra,
+    ):
+        from librewxr.config import settings
+        interval = settings.fetch_interval
+        lag = interval + lag_extra
+        monkeypatch.setattr(settings, "max_frames", 3)
+        monkeypatch.setattr(settings, "fetch_lag", lag)
+        boundary = 1000 * interval
+        # The cycle for slot ``boundary`` starts at boundary + lag.
+        monkeypatch.setattr(
+            "librewxr.data.fetcher.time.time", lambda: float(boundary + lag),
+        )
+        store = FrameStore(max_frames=8)
+        fetcher, source = _build_fetcher(
+            store, TileCache(max_mb=1), None, small_region,
+        )
+
+        await fetcher._fetch_all_frames()
+
+        assert await store.get_timestamps() == [
+            boundary - 2 * interval, boundary - interval, boundary,
+        ]
+        step = interval // 60
+        assert sorted(m for _, m in source.live_calls) == [step, 2 * step, 3 * step]
+        frame = await store.get_frame(boundary)
+        assert frame.observation_time("TESTREG") == boundary
+        assert not fetcher._carried_regions
+
+    async def test_zero_lag_matches_the_boundary_rule(
+        self, monkeypatch, small_region,
+    ):
+        from librewxr.config import settings
+        interval = settings.fetch_interval
+        monkeypatch.setattr(settings, "max_frames", 2)
+        monkeypatch.setattr(settings, "fetch_lag", 0)
+        boundary = 1000 * interval
+        monkeypatch.setattr(
+            "librewxr.data.fetcher.time.time", lambda: float(boundary + 5),
+        )
+        store = FrameStore(max_frames=8)
+        fetcher, source = _build_fetcher(
+            store, TileCache(max_mb=1), None, small_region,
+        )
+        await fetcher._fetch_all_frames()
+        assert await store.get_timestamps() == [boundary - interval, boundary]
+        assert sorted(m for _, m in source.live_calls) == [0, interval // 60]
+
+
 class _StubSatelliteInstance:
     """Satellite source stand-in exposing only what the background task uses."""
 

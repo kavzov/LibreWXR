@@ -27,6 +27,7 @@ from librewxr.sources.regional.north_america.usa.radar.mrms import (
     MRMSCompositeSource,
     MRMSSource,
 )
+from librewxr.data import fetch_slots
 from librewxr.data.store import FrameStore, RadarFrame
 from librewxr.sources import collect_radar_contributions
 from librewxr.sources._base import (
@@ -274,8 +275,9 @@ class RadarFetcher:
         """Backfill historical frames, then enter the regular refresh loop.
 
         The loop sleeps until the next clock-aligned boundary (e.g. the next
-        :x0 minute mark when fetch_interval=600) so that frame timestamps are
-        always on clean multiples regardless of when the server started.
+        :x0 minute mark when fetch_interval=600) plus ``fetch_lag``, so that
+        frame timestamps are always on clean multiples regardless of when the
+        server started (see ``fetch_slots``).
         """
         cycle_start = time.time()
         logger.debug("─── fetch cycle start (initial backfill) ───")
@@ -309,11 +311,15 @@ class RadarFetcher:
         interval = settings.fetch_interval
         while True:
             now = time.time()
-            next_boundary = (int(now // interval) + 1) * interval
-            await asyncio.sleep(max(next_boundary - now, 1.0))
+            next_start = fetch_slots.next_cycle_start(
+                now, interval, settings.fetch_lag,
+            )
+            await asyncio.sleep(max(next_start - now, 1.0))
             cycle_start = time.time()
+            # Log the slot the cycle fetches; with fetch_lag 0 that is the
+            # boundary the cycle starts on.
             boundary_iso = datetime.fromtimestamp(
-                next_boundary, tz=timezone.utc,
+                next_start - settings.fetch_lag, tz=timezone.utc,
             ).strftime("%Y-%m-%d %H:%M UTC")
             logger.debug("─── fetch cycle start (boundary %s) ───", boundary_iso)
             nowcast_s = 0.0
@@ -465,9 +471,10 @@ class RadarFetcher:
         nwp_task = asyncio.create_task(self._fetch_auxiliary_grids())
         try:
             interval = settings.fetch_interval
-            now_rounded = int(time.time() // interval) * interval
+            now = time.time()
+            newest = fetch_slots.newest_slot(now, interval, settings.fetch_lag)
             radar_s, post_s, write_s = await self._fetch_timestamps(
-                [(now_rounded, "live", 0)]
+                [(newest, "live", fetch_slots.minutes_ago(newest, now, interval))]
             )
         finally:
             # Capture any in-flight radar exception BEFORE the await: if
@@ -525,7 +532,11 @@ class RadarFetcher:
         don't want to gate the radar cycle on it.
         """
         nwp_horizon = settings.nowcast_frames * settings.fetch_interval
-        nwp_history = settings.max_frames * settings.fetch_interval
+        # The oldest radar slot sits fetch_lag further back than the
+        # wall clock suggests (see ``fetch_slots``).
+        nwp_history = (
+            settings.max_frames * settings.fetch_interval + settings.fetch_lag
+        )
 
         # Build (label, grid, kwargs, failure-message) tuples for every
         # active NWP contribution.  ``inspect.signature`` decides whether
@@ -666,8 +677,11 @@ class RadarFetcher:
         nwp_task = asyncio.create_task(self._fetch_auxiliary_grids())
         try:
             interval = settings.fetch_interval
-            interval_min = interval // 60
-            now_rounded = int(time.time() // interval) * interval
+            now = time.time()
+            # Slot timestamps step back from the newest slot whose cycle
+            # has started; sources get ``minutes_ago`` relative to the
+            # wall-clock boundary (see ``fetch_slots``).
+            newest = fetch_slots.newest_slot(now, interval, settings.fetch_lag)
 
             # Skip timestamps that already have all enabled regions.
             # Incomplete frames (e.g. a region fetch failed transiently) are
@@ -679,7 +693,7 @@ class RadarFetcher:
             # no longer serve (or that left the store) — past that point the
             # stale copy is final and retrying is wasted bandwidth.
             refetch_cutoff = (
-                now_rounded - self._CARRY_FORWARD_REFETCH_MAX_INTERVALS * interval
+                newest - self._CARRY_FORWARD_REFETCH_MAX_INTERVALS * interval
             )
             # Rebuild retry provenance from persistent source times, including
             # legacy caches with unknown times. A restart must not finalize a
@@ -702,8 +716,8 @@ class RadarFetcher:
             ts_and_sources: list[tuple[int, str, int | datetime]] = []
 
             for i in range(settings.max_frames):
-                minutes_ago = i * interval_min
-                ts = now_rounded - i * interval
+                ts = newest - i * interval
+                minutes_ago = fetch_slots.minutes_ago(ts, now, interval)
 
                 # Carried-forward regions are stale copies; while their slot
                 # is inside the recovery window they count as missing so the

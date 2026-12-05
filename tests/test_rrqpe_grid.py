@@ -1032,6 +1032,39 @@ class TestFetchFrameSlotting:
         assert calls[0]["history_seconds"] == expected_history
 
 
+    async def test_scan_refresh_follows_the_lagged_newest_slot(self, monkeypatch):
+        """With ``fetch_lag`` the newest slot arrives as minutes_ago > 0;
+        it must still trigger the one refresh per cycle, and the history
+        window grows by the lag."""
+        grid = RRQPEGrid(downsample=4)
+        calls = []
+
+        async def _fake_fetch(**kwargs):
+            calls.append(kwargs)
+
+        monkeypatch.setattr(grid, "fetch", _fake_fetch)
+        monkeypatch.setattr(settings, "fetch_interval", 300)
+        monkeypatch.setattr(settings, "fetch_lag", 320)
+        boundary = 1000 * 600
+        # Cycle for slot ``boundary`` starts at boundary + 320: the newest
+        # slot is 5 minutes before the wall-clock boundary boundary + 300.
+        monkeypatch.setattr(
+            "librewxr.sources.world.rrqpe.source.time.time",
+            lambda: float(boundary + 320),
+        )
+        src = RRQPESource(grid)
+        region = _rrqpe_region(4)
+        await src.fetch_frame(region, 5)
+        await src.fetch_frame(region, 10)
+        await src.fetch_frame(region, 60)
+        assert len(calls) == 1
+        assert calls[0]["history_seconds"] == (
+            settings.max_frames * 300 + 320
+            + settings.rrqpe_match_tolerance_seconds
+            + SCAN_INTERVAL_SECONDS
+        )
+
+
 # ── Always-on enabled set ──────────────────────────────────────────────
 
 

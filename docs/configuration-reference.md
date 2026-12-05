@@ -178,6 +178,20 @@ The default of 600 seconds (10 minutes) matches Rain Viewer's cadence. IEM publi
 | **Type** | integer |
 | **Unit** | seconds |
 
+### `LIBREWXR_FETCH_LAG`
+
+Seconds after a slot's nominal time at which the cycle that fetches it starts. With the default `0`, the cycle that starts at 12:40 fetches slot 12:40. A source that publishes later than the cycle starts has nothing for that slot yet, so it falls back to an older slot. The fetcher then stores the older data under the new slot as a carry-forward, and the newest frame duplicates the one before it until the next cycle. OPERA publishes each 5-minute composite 262–310 s after its slot (measured 2026-12-05), so with `LIBREWXR_FETCH_INTERVAL=300` the newest European frame is always such a copy, and its motion pair is zero.
+
+With a lag `L`, the cycle for slot `T` starts at `T + L`, and `T` is the newest slot. For OPERA at a 300 s interval, `320` starts the 12:40 slot's cycle at 12:45:20, when the composite is published. European data arrives when it does today, without the duplicate. Low-latency sources (MRMS, IEM) show their newest frame `L` seconds later than with `0`.
+
+Sources still receive `minutes_ago` relative to the current wall-clock boundary, so no source needs to know about the lag. RRQPE's per-cycle scan refresh, the NWP and RRQPE history windows, and the point nowcast's `stale` threshold all widen by `L`.
+
+| | |
+|---|---|
+| **Default** | `0` |
+| **Type** | integer, 0–3600 |
+| **Unit** | seconds |
+
 ### `LIBREWXR_MAX_FRAMES`
 
 Number of past radar frames to keep in memory. Each frame stores radar data for all enabled regions.
