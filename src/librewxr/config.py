@@ -551,6 +551,16 @@ class Settings(BaseSettings):
     # needs the pixel sharpness).  No effect when nowcast is on, since that
     # path uses the module constant ``_TARGET_FLOW_DIM`` in nowcast.py.
     arrow_flow_target_dim: int = 500
+    # Ring of past per-region radar flows for the motion tiles of radar data
+    # clients (``/v2/radar/data/v1/motion/...``, docs/radar-data-tiles.md).
+    # One entry per pipeline cycle, keyed by the newest frame of its pair;
+    # it must cover every past frame pair the metadata lists (12 past frames
+    # = 11 pairs, plus the newest flow behind the nowcast).  Each flow is
+    # stored as float16 with its longest side at most ``radar_motion_ring_dim``
+    # px (256: the midpoint error on US convection matched 500 and 1000 px).
+    # 0 entries disables the motion tiles.
+    radar_motion_ring_size: int = Field(default=12, ge=0, le=48)
+    radar_motion_ring_dim: int = Field(default=256, ge=32, le=1000)
     # Resolution of the global composite NWP flow raster used by the
     # arrow overlay outside radar coverage, in degrees.  0.25 (default)
     # gives a 721×1440 float32 grid (~4 MB, <1s Farneback/cycle).  The

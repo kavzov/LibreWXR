@@ -1509,6 +1509,24 @@ Arrows draw on a 32-pixel (256-tile) or 48-pixel (512-tile) grid and downsample 
 
 **No effect when nowcast is on** — that path uses the module constant `_TARGET_FLOW_DIM = 1000` in `nowcast.py`, so the two paths no longer share tuning. If you turn nowcast back on, you don't need to revisit this setting.
 
+### `LIBREWXR_RADAR_MOTION_RING_SIZE`
+
+How many nowcast cycles of per-region optical flow the pipeline keeps for radar data motion tiles (`/v2/radar/data/v1/motion/...`, see [radar-data-tiles.md](radar-data-tiles.md#motion)). One entry per cycle, keyed by the newest frame; 12 covers the 12 past frames of the default window. `0` disables motion tiles (`radar.data.motion` becomes `null`).
+
+| | |
+|---|---|
+| **Default** | `12` |
+| **Type** | integer, 0–48 |
+
+### `LIBREWXR_RADAR_MOTION_RING_DIM`
+
+Longest side, in pixels, of each region's flow in the motion ring (float16 memmaps in the nowcast directory). The flows are smooth fields: 256 px (about 48 km per pixel on USCOMP, 3 MB per ring entry over all regions) gave the same midpoint error on US convection as 500 and 1000 px.
+
+| | |
+|---|---|
+| **Default** | `256` |
+| **Type** | integer, 32–1000 |
+
 ### `LIBREWXR_ARROW_NWP_FLOW_RESOLUTION_DEG`
 
 Resolution of the global composite NWP flow raster used by the arrow overlay outside radar coverage, in degrees. One Farneback pass per fetch cycle over two `NWPChain.sample()` snapshots at T and T−1.

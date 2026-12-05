@@ -94,3 +94,30 @@ async def test_generate_moves_forecast_despite_repeated_latest_slots(monkeypatch
     result = await forecast.get_animation_frame(1450)
     assert result is not None
     assert np.array_equal(result.regions['TEST'], frames[-1].regions['TEST'])
+
+
+async def test_generate_records_the_pair_motion_for_radar_data_clients(monkeypatch):
+    for key, value in {'fetch_interval': 300, 'nowcast_enabled': True,
+                       'nowcast_frames': 2, 'nowcast_blend_mode': 'radar',
+                       'radar_animation_substeps': 2, 'arrow_flow_enabled': False,
+                       'nowcast_coarsen_enabled': False,
+                       'radar_motion_ring_size': 4}.items():
+        monkeypatch.setattr(settings, key, value)
+    frames = [frame(1000, 1000, 100), frame(1300, 1300, 104)]
+    forecast = NowcastStore()
+    try:
+        gen = NowcastGenerator(Store(frames), forecast, nowcast_contributions=[])
+        await gen.generate()
+        entry = forecast.motion_entry(1300)
+        assert entry is not None
+        assert (entry.version, entry.interval) == (0, 300)
+        assert entry.shapes == {'TEST': (120, 240)}
+        flow = np.asarray(entry.flows['TEST'], dtype=np.float32)
+        # The cell moved 4 px east in one interval.
+        yy, xx = np.nonzero(scan(104) > 0)
+        assert flow[yy, xx, 0].mean() == pytest.approx(4, abs=0.8)
+        assert abs(flow[yy, xx, 1].mean()) < 0.8
+        # The next cycle of the same frame content keeps the entry.
+        assert not await forecast.record_motion(1300, 0, 300, {}, {})
+    finally:
+        forecast.cleanup()

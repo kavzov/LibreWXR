@@ -111,6 +111,26 @@ class RadarDataFrame(BaseModel):
     period: Literal["past", "nowcast"]
 
 
+class RadarDataMotion(BaseModel):
+    """Motion tiles between neighbouring data frames (stage R3).
+
+    R and G: displacement from ``frame0`` to ``frame1`` in pixels of a
+    ``unit_tile_size`` data tile of the same zoom (+x east, +y south),
+    ``(byte - bias) * scale``; A = 0 where the motion is unknown.
+    """
+
+    url_template: str
+    tile_size: int
+    unit_tile_size: int
+    encoding: Literal["int8-rg"] = "int8-rg"
+    scale: float
+    bias: int
+    minimum: float
+    maximum: float
+    nodata: Literal["alpha-zero"] = "alpha-zero"
+    components: list[str] = Field(default_factory=lambda: ["dx", "dy"])
+
+
 class RadarDataTiles(BaseModel):
     """Numeric radar tiles (additive; see docs/radar-data-tiles.md)."""
 
@@ -126,6 +146,7 @@ class RadarDataTiles(BaseModel):
     # Display calibration already applied to satellite (RRQPE) pixels.
     rrqpe_dbz_offset: float
     frames: list[RadarDataFrame]
+    motion: RadarDataMotion | None = None
 
 
 class RadarData(BaseModel):
