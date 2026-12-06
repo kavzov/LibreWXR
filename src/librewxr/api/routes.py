@@ -100,6 +100,7 @@ from librewxr.tiles.motion_renderer import (
     render_motion_tile,
 )
 from librewxr.tiles.radar_data import (
+    RADAR_DATA_CONTENT_REVISION,
     RADAR_DATA_DBZ_OFFSET,
     RADAR_DATA_DBZ_SCALE,
     RADAR_DATA_FLAGS,
@@ -108,7 +109,6 @@ from librewxr.tiles.radar_data import (
     RADAR_DATA_MIN_ZOOM,
     RADAR_DATA_SCHEMES,
     RADAR_DATA_TILE_SIZE,
-    constant_radar_data_png,
     chain_model_token,
     model_token,
     nowcast_frame_token,
@@ -1692,6 +1692,7 @@ async def _radar_data_tiles() -> RadarDataTiles:
             noise_floor_dbz=settings.noise_floor_dbz,
         ),
         flags=dict(RADAR_DATA_FLAGS),
+        content_revision=RADAR_DATA_CONTENT_REVISION,
         rrqpe_dbz_offset=settings.rrqpe_dbz_offset,
         frames=[frames[ts] for ts in sorted(frames)],
         motion=_radar_data_motion(),
@@ -1755,7 +1756,8 @@ async def _radar_data_resolve(token: str) -> tuple[int, str]:
     if requested.period != current.period:
         # An observation replaces a forecast slot, never the other way round.
         raise replaced if requested.period == "nowcast" else not_yet
-    if requested.order < parse_frame_token(current.frame).order:
+    known = parse_frame_token(current.frame)
+    if (requested.revision, requested.order) < (known.revision, known.order):
         raise replaced
     raise not_yet
 
@@ -2056,15 +2058,13 @@ async def radar_data_tile(
             )
 
             def _encode() -> CachedRender:
-                if geom.is_transparent and has_nwp:
-                    data = constant_radar_data_png(True)
-                else:
-                    data = render_radar_data_tile(
-                        geom,
-                        radar_provenance(names, z, x, y),
-                        forecast=period == "nowcast",
-                        has_nwp=has_nwp,
-                    )
+                # Dry tiles too: they carry the coverage flags.
+                data = render_radar_data_tile(
+                    geom,
+                    radar_provenance(names, z, x, y),
+                    forecast=period == "nowcast",
+                    has_nwp=has_nwp,
+                )
                 return CachedRender(data, compute_etag(data))
 
             if present_executor is not None:

@@ -142,6 +142,8 @@ class RadarDataTiles(BaseModel):
     max_zoom: int
     value: RadarDataValue
     flags: dict[str, int]
+    # 1: satellite/model flags on every valid pixel (radar coverage mask).
+    content_revision: int = 0
     nodata: Literal["alpha-zero"] = "alpha-zero"
     # Display calibration already applied to satellite (RRQPE) pixels.
     rrqpe_dbz_offset: float

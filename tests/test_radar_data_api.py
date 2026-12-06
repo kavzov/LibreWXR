@@ -134,11 +134,12 @@ def test_metadata_adds_radar_data_without_changing_existing_keys(radar_api):
         "noise_floor_dbz": routes.settings.noise_floor_dbz,
     }
     assert data["flags"] == {"snow": 1, "satellite": 2, "model": 4, "forecast": 8}
+    assert data["content_revision"] == 1
     assert data["nodata"] == "alpha-zero"
     assert data["rrqpe_dbz_offset"] == routes.settings.rrqpe_dbz_offset
     assert data["frames"] == [
-        {"time": ts_prev, "frame": f"{ts_prev}-r1m0", "period": "past"},
-        {"time": ts, "frame": f"{ts}-r1m0", "period": "past"},
+        {"time": ts_prev, "frame": f"{ts_prev}-k1r1m0", "period": "past"},
+        {"time": ts, "frame": f"{ts}-k1r1m0", "period": "past"},
     ]
     for frame in data["frames"]:
         assert re.match(RADAR_DATA_FRAME_PATTERN, frame["frame"])
@@ -149,7 +150,7 @@ def test_tokens_carry_the_ifs_model_version(radar_api, monkeypatch):
         routes, "ecmwf_grid", _StubModelGrid("2026-12-04T06:00:00+00:00:g1:c3")
     )
     frames = _metadata(radar_api)["data"]["frames"]
-    assert frames[-1]["frame"] == f"{radar_api['ts']}-r1m202612040600g1c3"
+    assert frames[-1]["frame"] == f"{radar_api['ts']}-k1r1m202612040600g1c3"
 
 
 def test_nowcast_frames_need_an_anchor(radar_api, monkeypatch):
@@ -170,7 +171,7 @@ def test_nowcast_frames_need_an_anchor(radar_api, monkeypatch):
 
 def _wet_tile(api, frame: str | None = None):
     if frame is None:
-        frame = f"{api['ts']}-r1m0"
+        frame = f"{api['ts']}-k1r1m0"
     return api["client"].get(_tile_url(frame, *WET))
 
 
@@ -207,7 +208,7 @@ def test_data_tile_is_immutable_with_etag_and_304(radar_api):
     assert response.headers["cache-control"] == IMMUTABLE
     etag = response.headers["etag"]
     again = radar_api["client"].get(
-        _tile_url(f"{radar_api['ts']}-r1m0", *WET), headers={"If-None-Match": etag}
+        _tile_url(f"{radar_api['ts']}-k1r1m0", *WET), headers={"If-None-Match": etag}
     )
     assert again.status_code == 304
     assert again.headers["cache-control"] == IMMUTABLE
@@ -243,7 +244,7 @@ def test_data_tile_reuses_a_palette_tile_geometry(radar_api, monkeypatch):
 
 def test_dry_tile_inside_coverage_is_the_constant_dry_tile(radar_api):
     # z4 4/6 lies inside USCOMP but away from the radar block.
-    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-r1m0", 4, 4, 6))
+    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-k1r1m0", 4, 4, 6))
     assert response.status_code == 200
     rgba = _rgba(response.content)
     assert (rgba[..., :3] == 0).all()
@@ -251,7 +252,7 @@ def test_dry_tile_inside_coverage_is_the_constant_dry_tile(radar_api):
 
 
 def test_tile_without_radar_or_model_has_no_data(radar_api):
-    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-r1m0", 4, 0, 0))
+    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-k1r1m0", 4, 0, 0))
     assert response.status_code == 200
     assert (_rgba(response.content) == 0).all()
 
@@ -271,11 +272,34 @@ class _ModelChain:
 
 def test_with_a_model_every_pixel_has_data(radar_api, monkeypatch):
     monkeypatch.setattr(routes, "nwp_chain", _ModelChain())
-    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-r1m0", 4, 0, 0))
+    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-k1r1m0", 4, 0, 0))
     assert response.status_code == 200
     rgba = _rgba(response.content)
     assert (rgba[..., 3] == 255).all()
-    assert (rgba[..., :3] == 0).all()
+    assert (rgba[..., 0] == 0).all() and (rgba[..., 2] == 0).all()
+    # No radar region here: every dry pixel says so (coverage mask).
+    assert (rgba[..., 1] == FLAG_MODEL).all()
+
+
+def test_dry_pixels_outside_radar_carry_the_model_flag(radar_api, monkeypatch):
+    # z4 3/6 reaches south of USCOMP: dry pixels there are model fill.
+    monkeypatch.setattr(routes, "nwp_chain", _ModelChain())
+    response = radar_api["client"].get(_tile_url(f"{radar_api['ts']}-k1r1m0", 4, 3, 6))
+    assert response.status_code == 200
+    rgba = _rgba(response.content)
+    assert (rgba[..., 3] == 255).all()
+    dry = rgba[..., 0] == 0
+    assert set(np.unique(rgba[dry, 1]).tolist()) == {0, FLAG_MODEL}
+    # Radar-covered pixels keep G = 0, wet or dry.
+    assert (rgba[~dry, 1] == 0).all()
+
+
+def test_tokens_of_an_older_content_revision_are_gone(radar_api):
+    client, ts = radar_api["client"], radar_api["ts"]
+    # The same frame before the coverage flags (no k): cached tiles of it
+    # must not mix with the new ones.
+    _assert_error(client.get(_tile_url(f"{ts}-r1m0", *WET)), 410)
+    _assert_error(client.get(_tile_url(f"{ts}-k2r1m0", *WET)), 503)
 
 
 # --- nowcast ----------------------------------------------------------------
@@ -301,11 +325,11 @@ def test_nowcast_frames_are_tokened_by_their_anchor(radar_api, nowcast):
     ts = radar_api["ts"]
     frames = _metadata(radar_api)["data"]["frames"]
     assert frames[-1] == {
-        "time": ts + 600, "frame": f"{ts + 600}-n{ts}v1m0", "period": "nowcast",
+        "time": ts + 600, "frame": f"{ts + 600}-k1n{ts}v1m0", "period": "nowcast",
     }
     # The slot equal to the newest observation is not advertised twice.
     assert [f["time"] for f in frames].count(ts) == 1
-    response = radar_api["client"].get(_tile_url(f"{ts + 600}-n{ts}v1m0", *WET))
+    response = radar_api["client"].get(_tile_url(f"{ts + 600}-k1n{ts}v1m0", *WET))
     assert response.status_code == 200
     rgba = _rgba(response.content)
     wet = rgba[..., 0] > 0
@@ -325,12 +349,12 @@ def test_nowcast_anchor_survives_a_state_round_trip(nowcast):
 
 def test_older_nowcast_is_gone_and_newer_asks_to_retry(radar_api, nowcast):
     ts, client = radar_api["ts"], radar_api["client"]
-    _assert_error(client.get(_tile_url(f"{ts + 600}-n{ts_prev(radar_api)}v1m0", *WET)), 410)
-    _assert_error(client.get(_tile_url(f"{ts + 600}-n{ts}v2m0", *WET)), 503)
+    _assert_error(client.get(_tile_url(f"{ts + 600}-k1n{ts_prev(radar_api)}v1m0", *WET)), 410)
+    _assert_error(client.get(_tile_url(f"{ts + 600}-k1n{ts}v2m0", *WET)), 503)
     # A past token for a slot this worker still forecasts: not loaded yet.
-    _assert_error(client.get(_tile_url(f"{ts + 600}-r1m0", *WET)), 503)
+    _assert_error(client.get(_tile_url(f"{ts + 600}-k1r1m0", *WET)), 503)
     # A forecast token for a slot that is now observed: replaced.
-    _assert_error(client.get(_tile_url(f"{ts}-n{ts_prev(radar_api)}v1m0", *WET)), 410)
+    _assert_error(client.get(_tile_url(f"{ts}-k1n{ts_prev(radar_api)}v1m0", *WET)), 410)
 
 
 class _ChainWithSources(_ModelChain):
@@ -351,11 +375,11 @@ def test_nowcast_tokens_follow_every_chain_model(radar_api, nowcast, monkeypatch
     monkeypatch.setattr(routes, "ecmwf_grid", ifs)
     monkeypatch.setattr(routes, "nwp_chain", _ChainWithSources(ifs, hrrr))
     first = _metadata(radar_api)["data"]["frames"][-1]["frame"]
-    assert first.startswith(f"{ts + 600}-n{ts}v1m202612041000h")
+    assert first.startswith(f"{ts + 600}-k1n{ts}v1m202612041000h")
     assert client.get(_tile_url(first, *WET)).status_code == 200
     past = _metadata(radar_api)["data"]["frames"][0]["frame"]
     # Regional models are not pinned: they enter past tokens live.
-    assert re.fullmatch(rf"{ts_prev(radar_api)}-r1m202612041000h[0-9a-f]{{8}}", past)
+    assert re.fullmatch(rf"{ts_prev(radar_api)}-k1r1m202612041000h[0-9a-f]{{8}}", past)
 
     hrrr.frame_count = 19  # another lead of the same run
     second = _metadata(radar_api)["data"]["frames"][-1]["frame"]
@@ -371,24 +395,38 @@ def ts_prev(api) -> int:
     return api["ts_prev"]
 
 
+
+def test_nowcast_tile_carries_the_coverage_of_its_regions(radar_api, nowcast, monkeypatch):
+    # The nowcast frame holds only USCOMP (extrapolated from its anchor):
+    # the dry ground south of it is model fill, flagged like a past frame.
+    monkeypatch.setattr(routes, "nwp_chain", _ModelChain())
+    ts = radar_api["ts"]
+    frames = radar_api["client"].get("/public/weather-maps.json").json()["radar"]["data"]
+    token = next(f["frame"] for f in frames["frames"] if f["time"] == ts + 600)
+    response = radar_api["client"].get(_tile_url(token, 4, 3, 6))
+    assert response.status_code == 200
+    rgba = _rgba(response.content)
+    dry = rgba[..., 0] == 0
+    assert set(np.unique(rgba[dry, 1]).tolist()) == {0, FLAG_MODEL}
+
 # --- errors -----------------------------------------------------------------
 
 
 def test_merged_frame_or_older_model_is_gone(radar_api, monkeypatch):
     ts, client = radar_api["ts"], radar_api["client"]
-    _assert_error(client.get(_tile_url(f"{ts}-r0m0", *WET)), 410)
+    _assert_error(client.get(_tile_url(f"{ts}-k1r0m0", *WET)), 410)
     monkeypatch.setattr(
         routes, "ecmwf_grid", _StubModelGrid("2026-12-04T06:00:00+00:00:g1:c3")
     )
-    _assert_error(client.get(_tile_url(f"{ts}-r1m0", *WET)), 410)
-    _assert_error(client.get(_tile_url(f"{ts}-r1m202612040600g1c2", *WET)), 410)
-    assert client.get(_tile_url(f"{ts}-r1m202612040600g1c3", *WET)).status_code == 200
+    _assert_error(client.get(_tile_url(f"{ts}-k1r1m0", *WET)), 410)
+    _assert_error(client.get(_tile_url(f"{ts}-k1r1m202612040600g1c2", *WET)), 410)
+    assert client.get(_tile_url(f"{ts}-k1r1m202612040600g1c3", *WET)).status_code == 200
 
 
 def test_newer_frame_version_or_model_asks_to_retry(radar_api):
     ts, client = radar_api["ts"], radar_api["client"]
-    _assert_error(client.get(_tile_url(f"{ts}-r2m0", *WET)), 503)
-    _assert_error(client.get(_tile_url(f"{ts}-r1m202612040600g1c3", *WET)), 503)
+    _assert_error(client.get(_tile_url(f"{ts}-k1r2m0", *WET)), 503)
+    _assert_error(client.get(_tile_url(f"{ts}-k1r1m202612040600g1c3", *WET)), 503)
 
 
 def test_frames_outside_the_window(radar_api):
