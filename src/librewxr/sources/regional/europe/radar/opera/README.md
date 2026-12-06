@@ -64,7 +64,7 @@ block in the top-level `README.md` and `docs/coverage.md`.
 ## Stations
 
 ~155 operational European radars from the EUMETNET OPERA database.  The
-full list lives in `stations.py` together with the 300 km C-band range
+full list lives in `stations.py` together with the 200 km range
 override; both feed `data/coverage.py` via the `RadarSourceContribution`.
 Regenerate by downloading `Data/OPERA_RADARS_DB_<date>.json` from the
 OPERA Database page and filtering on `status="1"`.

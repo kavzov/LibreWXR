@@ -311,7 +311,7 @@ def build_radar_sources() -> list[Source]:
     ``librewxr.sources.regional.../radar/<source>/stations.py`` so adding
     or removing a station propagates through to the map automatically.
     Range is ``RADAR_RANGE_KM`` (240 km) by default, overridden per-region
-    via each source's ``RANGE_OVERRIDES`` (300 km for OPERA's C-band
+    via each source's ``RANGE_OVERRIDES`` (200 km for OPERA's C-band
     network, 120 km for the SNET overlay, 450 km for the CWA typhoon
     extent) — same numbers the runtime coverage mask uses.
     """
@@ -369,7 +369,7 @@ def build_radar_sources() -> list[Source]:
     for poly in union_of_radar_circles(SNET_STATIONS, range_for("SVCOMP")):
         radar.append(Source("MARN/SNET (El Salvador)", "#bcbd22", poly))
 
-    # OPERA — 184 European stations at 300 km each (C-band).  The
+    # OPERA — 184 European stations at 200 km each (C-band).  The
     # union naturally splits into a continental piece, Iceland,
     # Ireland-and-Britain, etc. where station gaps exceed range.
     for poly in union_of_radar_circles(OPERA_STATIONS, range_for("OPERA")):
