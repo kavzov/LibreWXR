@@ -20,6 +20,7 @@ from librewxr.tiles.radar_data import (
     FLAG_MODEL,
     FLAG_SATELLITE,
     FLAG_SNOW,
+    RADAR_DATA_CONTENT_REVISION,
     RADAR_DATA_FRAME_PATTERN,
     RADAR_DATA_TILE_SIZE,
     chain_model_token,
@@ -73,8 +74,8 @@ def test_frame_tokens_round_trip_and_match_the_published_pattern():
     model = model_token("2026-12-04T06:00:00+00:00:g1:c3")
     past = past_frame_token(1796377500, 2, model)
     nowcast = nowcast_frame_token(1796378100, 1796377500, 2, model)
-    assert past == "1796377500-r2m202612040600g1c3"
-    assert nowcast == "1796378100-n1796377500v2m202612040600g1c3"
+    assert past == "1796377500-k1r2m202612040600g1c3"
+    assert nowcast == "1796378100-k1n1796377500v2m202612040600g1c3"
     pattern = re.compile(RADAR_DATA_FRAME_PATTERN)
     for token in (past, nowcast, past_frame_token(1796377500, 0, "m0")):
         assert pattern.match(token)
@@ -84,6 +85,15 @@ def test_frame_tokens_round_trip_and_match_the_published_pattern():
     assert parse_frame_token(past).time == 1796377500
     assert parse_frame_token(nowcast).period == "nowcast"
     assert parse_frame_token(nowcast).time == 1796378100
+    assert parse_frame_token(past).revision == RADAR_DATA_CONTENT_REVISION == 1
+
+
+def test_tokens_without_a_revision_are_revision_zero():
+    old = parse_frame_token("1796377500-r2m0")
+    assert old is not None and old.revision == 0 and old.order == (2, 0, 0, 0)
+    assert past_frame_token(1796377500, 2, "m0", revision=0) == "1796377500-r2m0"
+    new = parse_frame_token(past_frame_token(1796377500, 2, "m0"))
+    assert new.order == old.order and new.revision > old.revision
 
 
 @pytest.mark.parametrize(
@@ -98,6 +108,9 @@ def test_frame_tokens_round_trip_and_match_the_published_pattern():
         "1796377500-n1796377500m0",
         "1796377500-r2m2026120406g1c3",
         "1796377500-r2m0.png",
+        "1796377500-kr2m0",
+        "1796377500-k1m0",
+        "1796377500-r2m0k1",
     ],
 )
 def test_malformed_tokens_do_not_parse(token):
@@ -160,7 +173,7 @@ def test_chain_model_token_covers_every_source():
 # --- byte layout --------------------------------------------------------------
 
 
-def test_encode_keeps_codes_and_sets_flags_only_on_wet_pixels():
+def test_encode_keeps_codes_and_only_coverage_flags_on_dry_pixels():
     values = np.array([[0, 20], [84, 255]], dtype=np.uint8)
     snow = np.array([[True, True], [False, True]])
     provenance = np.array(
@@ -172,7 +185,7 @@ def test_encode_keeps_codes_and_sets_flags_only_on_wet_pixels():
     np.testing.assert_array_equal(
         rgba[..., 1],
         [
-            [0, FLAG_SATELLITE | FLAG_SNOW | FLAG_FORECAST],
+            [FLAG_MODEL, FLAG_SATELLITE | FLAG_SNOW | FLAG_FORECAST],
             [FLAG_FORECAST, FLAG_MODEL | FLAG_SNOW | FLAG_FORECAST],
         ],
     )
@@ -244,8 +257,17 @@ def test_dry_and_nodata_tiles_are_memoised_constants():
     uncovered = np.full((SIZE, SIZE), FLAG_MODEL, dtype=np.uint8)
 
     with_model = render_radar_data_tile(dry, uncovered, forecast=False, has_nwp=True)
-    assert with_model is constant_radar_data_png(True)
-    assert (_rgba(with_model) == [0, 0, 0, 255]).all()
+    assert with_model is constant_radar_data_png(True, FLAG_MODEL)
+    assert (_rgba(with_model) == [0, FLAG_MODEL, 0, 255]).all()
+
+    covered_with_model = render_radar_data_tile(dry, covered, forecast=False, has_nwp=True)
+    assert covered_with_model is constant_radar_data_png(True)
+    assert (_rgba(covered_with_model) == [0, 0, 0, 255]).all()
+
+    satellite = np.full((SIZE, SIZE), FLAG_SATELLITE, dtype=np.uint8)
+    for has_nwp in (True, False):
+        tile = render_radar_data_tile(dry, satellite, forecast=True, has_nwp=has_nwp)
+        assert tile is constant_radar_data_png(True, FLAG_SATELLITE)
 
     radar_only = render_radar_data_tile(dry, covered, forecast=False, has_nwp=False)
     assert radar_only is constant_radar_data_png(True)
@@ -263,6 +285,26 @@ def test_partial_coverage_without_model_keeps_dry_and_nodata_apart():
     assert (rgba[:, : SIZE // 2, 3] == 255).all()
     assert (rgba[:, SIZE // 2 :, 3] == 0).all()
     assert (rgba[..., :3] == 0).all()
+
+
+def test_dry_tile_across_the_coverage_edge_carries_the_coverage_flags():
+    dry = TileGeometry.transparent(SIZE, fast_path="tier1_post_fill")
+    provenance = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    provenance[:, SIZE // 2 :] = FLAG_SATELLITE
+    provenance[: SIZE // 4, SIZE // 2 :] = FLAG_MODEL
+    rgba = _rgba(render_radar_data_tile(dry, provenance, forecast=True, has_nwp=True))
+    assert (rgba[..., 3] == 255).all()
+    assert (rgba[..., 0] == 0).all() and (rgba[..., 2] == 0).all()
+    # Dry pixels never carry snow or forecast, only where radar is missing.
+    np.testing.assert_array_equal(rgba[..., 1], provenance)
+
+    without_model = _rgba(
+        render_radar_data_tile(dry, provenance, forecast=False, has_nwp=False)
+    )
+    model = provenance == FLAG_MODEL
+    assert (without_model[model] == 0).all()
+    np.testing.assert_array_equal(without_model[~model, 1], provenance[~model])
+    assert (without_model[~model, 3] == 255).all()
 
 
 # --- provenance ---------------------------------------------------------------

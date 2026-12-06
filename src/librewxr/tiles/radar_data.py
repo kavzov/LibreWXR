@@ -50,6 +50,11 @@ from librewxr.tiles.coordinates import tile_pixel_latlons
 # Bump on any change to the byte layout, the flags, the token grammar or the
 # geometry inputs: the URLs are cached as immutable.
 RADAR_DATA_FORMAT_VERSION = 1
+# Content rules inside format v1 that v1 clients can ignore. Every frame
+# token names it (``k{revision}``), so tiles of two revisions never share a
+# URL. 1: satellite and model flags on every valid pixel, dry ones included
+# (radar coverage mask).
+RADAR_DATA_CONTENT_REVISION = 1
 RADAR_DATA_TILE_SIZE = 256
 RADAR_DATA_MIN_ZOOM = 0
 # A z7 pixel is ~0.75 km at 52 N, finer than the 1 km OPERA grid. Clients
@@ -64,6 +69,9 @@ FLAG_SNOW = 1
 FLAG_SATELLITE = 2
 FLAG_MODEL = 4
 FLAG_FORECAST = 8
+# Flags that say where no radar region covers a pixel; the only flags a dry
+# pixel carries (content revision 1).
+COVERAGE_FLAGS = FLAG_SATELLITE | FLAG_MODEL
 RADAR_DATA_FLAGS = {
     "snow": FLAG_SNOW,
     "satellite": FLAG_SATELLITE,
@@ -71,13 +79,14 @@ RADAR_DATA_FLAGS = {
     "forecast": FLAG_FORECAST,
 }
 
-# 10-digit unix time, period letter, ordered version parts, model token.
+# 10-digit unix time, content revision (absent: 0), period letter, ordered
+# version parts, model token.
 RADAR_DATA_FRAME_PATTERN = (
-    r"^\d{10}-(?:r\d{1,9}|n\d{10}v\d{1,9})"
+    r"^\d{10}-(?:k\d{1,3})?(?:r\d{1,9}|n\d{10}v\d{1,9})"
     r"m(?:0|\d{12}g\d{1,6}c\d{1,9}|\d{12}h[0-9a-f]{8})$"
 )
 _FRAME_RE = re.compile(
-    r"^(?P<time>\d{10})-"
+    r"^(?P<time>\d{10})-(?:k(?P<revision>\d{1,3}))?"
     r"(?:r(?P<version>\d{1,9})|n(?P<latest>\d{10})v(?P<latest_version>\d{1,9}))"
     r"m(?:(?P<nomodel>0)"
     r"|(?P<ref>\d{12})g(?P<grid>\d{1,6})c(?P<content>\d{1,9})"
@@ -90,12 +99,17 @@ _PNG_COMPRESS_LEVEL = 6
 
 @dataclass(frozen=True)
 class FrameToken:
-    """Parsed frame token; ``order`` compares content age within a period."""
+    """Parsed frame token; ``order`` compares content age within a period.
+
+    ``revision`` is the content revision (0 for tokens without ``k``); a
+    lower revision is older content whatever ``order`` says.
+    """
 
     period: str  # "past" or "nowcast"
     order: tuple[int, ...]
     time: int
     text: str
+    revision: int = 0
 
 
 def model_token(model_version: str | None) -> str:
@@ -198,14 +212,25 @@ def past_model_token(ifs_token: str, other_sources=()) -> str:
     return chain_model_token([_PinnedIFSVersion(ifs_token), *others])
 
 
-def past_frame_token(timestamp: int, frame_version: int, model: str) -> str:
-    return f"{timestamp}-r{int(frame_version)}{model}"
+def _revision_part(revision: int) -> str:
+    return f"k{int(revision)}" if revision else ""
+
+
+def past_frame_token(
+    timestamp: int, frame_version: int, model: str,
+    revision: int = RADAR_DATA_CONTENT_REVISION,
+) -> str:
+    return f"{timestamp}-{_revision_part(revision)}r{int(frame_version)}{model}"
 
 
 def nowcast_frame_token(
-    timestamp: int, latest_observation: int, latest_version: int, model: str
+    timestamp: int, latest_observation: int, latest_version: int, model: str,
+    revision: int = RADAR_DATA_CONTENT_REVISION,
 ) -> str:
-    return f"{timestamp}-n{int(latest_observation)}v{int(latest_version)}{model}"
+    return (
+        f"{timestamp}-{_revision_part(revision)}"
+        f"n{int(latest_observation)}v{int(latest_version)}{model}"
+    )
 
 
 def parse_frame_token(token: str) -> FrameToken | None:
@@ -219,13 +244,17 @@ def parse_frame_token(token: str) -> FrameToken | None:
         model = (int(match["chain_ref"]), 0, 0)
     else:
         model = (int(match["ref"]), int(match["grid"]), int(match["content"]))
+    revision = int(match["revision"]) if match["revision"] is not None else 0
     if match["version"] is not None:
-        return FrameToken("past", (int(match["version"]), *model), int(match["time"]), token)
+        return FrameToken(
+            "past", (int(match["version"]), *model), int(match["time"]), token, revision
+        )
     return FrameToken(
         "nowcast",
         (int(match["latest"]), int(match["latest_version"]), *model),
         int(match["time"]),
         token,
+        revision,
     )
 
 
@@ -286,7 +315,11 @@ def encode_radar_data(
     forecast: bool,
     valid: np.ndarray | bool = True,
 ) -> np.ndarray:
-    """Pack post-composite N0Q codes and flags into an RGBA array."""
+    """Pack post-composite N0Q codes and flags into an RGBA array.
+
+    Wet pixels carry every flag; dry pixels only the coverage flags
+    (satellite, model) of their provenance.
+    """
 
     values = np.asarray(values, dtype=np.uint8)
     rgba = np.zeros(values.shape + (4,), dtype=np.uint8)
@@ -296,7 +329,7 @@ def encode_radar_data(
         flags[snow_mask] |= FLAG_SNOW
     if forecast:
         flags |= FLAG_FORECAST
-    flags[~wet] = 0
+    flags[~wet] &= COVERAGE_FLAGS
     valid_mask = np.broadcast_to(np.asarray(valid, dtype=bool), values.shape)
     rgba[..., 0] = np.where(valid_mask, values, 0)
     rgba[..., 1] = np.where(valid_mask, flags, 0)
@@ -314,13 +347,19 @@ def encode_data_png(rgba: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
-@lru_cache(maxsize=2)
-def constant_radar_data_png(valid: bool) -> bytes:
-    """The dry tile (A = 255) or the no-data tile (A = 0), encoded once."""
+def constant_radar_data_png(valid: bool, flags: int = 0) -> bytes:
+    """A uniformly dry tile (A = 255, G = ``flags``) or the no-data tile
+    (A = 0), encoded once."""
 
+    return _constant_radar_data_png(bool(valid), int(flags) if valid else 0)
+
+
+@lru_cache(maxsize=8)
+def _constant_radar_data_png(valid: bool, flags: int) -> bytes:
     size = RADAR_DATA_TILE_SIZE
     rgba = np.zeros((size, size, 4), dtype=np.uint8)
     if valid:
+        rgba[..., 1] = flags
         rgba[..., 3] = 255
     return encode_data_png(rgba)
 
@@ -366,15 +405,21 @@ def render_radar_data_tile(
     rgba = radar_data_rgba(geometry, provenance, forecast=forecast, has_nwp=has_nwp)
     if rgba is not None:
         return encode_data_png(rgba)
-    if has_nwp:
-        return constant_radar_data_png(True)
-    covered = (provenance & FLAG_MODEL) == 0
-    if covered.all():
-        return constant_radar_data_png(True)
-    if not covered.any():
+    # Uniformly dry: only the coverage flags remain. Without a model the
+    # model pixels are no data and carry no flags.
+    coverage = provenance & COVERAGE_FLAGS
+    valid = np.ones(provenance.shape, dtype=bool)
+    if not has_nwp:
+        valid = (provenance & FLAG_MODEL) == 0
+        coverage = np.where(valid, coverage, 0).astype(np.uint8)
+    if not valid.any():
         return constant_radar_data_png(False)
+    first = int(coverage.flat[0])
+    if valid.all() and (coverage == first).all():
+        return constant_radar_data_png(True, first)
     rgba = np.zeros((RADAR_DATA_TILE_SIZE, RADAR_DATA_TILE_SIZE, 4), dtype=np.uint8)
-    rgba[..., 3] = np.where(covered, 255, 0)
+    rgba[..., 1] = coverage
+    rgba[..., 3] = np.where(valid, 255, 0)
     return encode_data_png(rgba)
 
 

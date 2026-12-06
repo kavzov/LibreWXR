@@ -25,7 +25,7 @@ fetcher and renderer respect.
 
 Polygons show the **union of effective coverage circles** around every
 radar station in each network — 240 km per NEXRAD/ECCC station,
-300 km per OPERA C-band station, matching the runtime coverage mask
+200 km per OPERA C-band station, matching the runtime coverage mask
 in [`librewxr.data.coverage`](../src/librewxr/data/coverage.py). The
 bumpy outlines reflect real radar coverage gaps (e.g. far northern
 Canada, eastern Aleutians, the Mediterranean between Greece and Cyprus,
@@ -40,7 +40,7 @@ box that would have implied coverage where none exists.
 | `PRCOMP` | NOAA MRMS — Puerto Rico | NEXRAD WSR-88D (1) | 240 km | 2 min | ~0.01° |
 | `GUCOMP` | NOAA MRMS — Guam | NEXRAD WSR-88D (1) | 240 km | 2 min | ~0.0085° |
 | `CACOMP` | ECCC MSC Canada | S-band dual-pol (33) | 240 km | 6 min | ~0.025° |
-| `OPERA` | EUMETNET OPERA | C-band (184, 27 countries) | 300 km | 5 min | 1 km LAEA |
+| `OPERA` | EUMETNET OPERA | C-band (184, 27 countries) | 200 km | 5 min | 1 km LAEA |
 | `ITCOMP` | DPC Italy (VMI) | C-band + X-band (24: 11 DPC + 13 partner) | 150 km | 5 min | 1 km tmerc |
 | `SVCOMP` | MARN El Salvador | S-band (1, San Andrés) | 120 km | 5 min | ~0.009° (~1 km) |
 | `TWCOMP` | CWA Taiwan QPESUMS | S/C-band (7) | 450 km | 10 min | ~0.0125° (~1.4 km) |

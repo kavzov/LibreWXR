@@ -168,7 +168,7 @@ def build_coverage_masks(
             mask builder testable in isolation.
         range_overrides: Optional mapping of region name to a custom
             effective range (km).  Regions absent here use
-            ``DEFAULT_RADAR_RANGE_KM``.  Used by OPERA (300 km C-band
+            ``DEFAULT_RADAR_RANGE_KM``.  Used by OPERA (200 km C-band
             reach), SVCOMP (120 km product), CWA TWCOMP (450 km typhoon
             buffer), and the MET Malaysia regions.
         coverage_polygons: Optional mapping of region name to a polygon

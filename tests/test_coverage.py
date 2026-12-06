@@ -223,3 +223,25 @@ def test_signature_tracks_parameters(_mask_state):
     assert cov.mask_signature(
         _ENABLED, _STATIONS, range_overrides={"SVCOMP": 150.0},
     ) != base
+
+
+def test_opera_covers_200_km_around_each_station(_mask_state):
+    """OPERA counts as radar only within 200 km of a station.
+
+    Beyond that the satellite estimate or the model fills dry pixels,
+    and the radar data tiles flag the pixels as not radar.
+    """
+    from librewxr.sources.regional.europe.radar.opera.stations import (
+        RANGE_OVERRIDES,
+    )
+
+    assert RANGE_OVERRIDES["OPERA"] == 200.0
+    vilnius = (54.6262, 25.1067)  # the OPERA station near Vilnius
+    cov.build_coverage_masks(
+        {"OPERA": [vilnius]}, range_overrides=dict(RANGE_OVERRIDES),
+    )
+    km_per_lon_degree = 111.32 * np.cos(np.radians(vilnius[0]))
+    lons = vilnius[1] + np.array([150.0, 250.0]) / km_per_lon_degree
+    lats = np.full(lons.shape, vilnius[0])
+    covered = cov.sample_coverage("OPERA", lats, lons)
+    assert covered.tolist() == [True, False]

@@ -29,11 +29,12 @@ difference.
       "value": {"encoding": "uint8-n0q", "dbz_scale": 0.5, "dbz_offset": -32.0,
                 "noise_floor_dbz": 10.0},
       "flags": {"snow": 1, "satellite": 2, "model": 4, "forecast": 8},
+      "content_revision": 1,
       "nodata": "alpha-zero",
       "rrqpe_dbz_offset": 0.0,
       "frames": [
-        {"time": 1796377500, "frame": "1796377500-r2m202612040600g1c3", "period": "past"},
-        {"time": 1796378700, "frame": "1796378700-n1796378100v1m202612040600g1c3",
+        {"time": 1796377500, "frame": "1796377500-k1r2m202612040600g1c3", "period": "past"},
+        {"time": 1796378700, "frame": "1796378700-k1n1796378100v1m202612040600g1c3",
          "period": "nowcast"}
       ],
       "motion": {
@@ -56,6 +57,8 @@ difference.
   opaque; its grammar is below for servers and caches.
 - `value` decodes the red byte; `noise_floor_dbz` is the server's noise
   floor, already applied (anything below it is stored as dry).
+- `content_revision` names the content rules inside format v1 (see
+  "Content revisions"). Absent means 0.
 - `rrqpe_dbz_offset` is the display calibration already applied to satellite
   (RRQPE) pixels, for information only.
 - `motion` describes motion tiles (below); it is `null` when the pipeline
@@ -66,12 +69,15 @@ difference.
 ## Frame tokens
 
 ```text
-{time}-r{frame_version}m{model}               past frame
-{time}-n{latest}v{latest_version}m{chain}     nowcast frame
+{time}-{rev}r{frame_version}m{model}               past frame
+{time}-{rev}n{latest}v{latest_version}m{chain}     nowcast frame
+{rev}     = k{content_revision} | (empty: revision 0)
 m{model} = m0 | m{YYYYMMDDHHMM}g{grid}c{content}
 m{chain} = m0 | m{YYYYMMDDHHMM}h{digest}
 ```
 
+- `k{content_revision}` is the content revision the tile was drawn with
+  (see "Content revisions"). Tokens of revision 0 have no `k` part.
 - `frame_version` is the FrameStore content version of the observation
   (it grows when a late radar region is merged in).
 - A nowcast frame is extrapolated from the newest observation; `latest` and
@@ -91,7 +97,8 @@ m{chain} = m0 | m{YYYYMMDDHHMM}h{digest}
   tokens. Production runs IFS alone.
 - `m0` means no model is loaded.
 
-The parts are ordered. When a request does not match the worker's current
+The parts are ordered, the content revision first: a token of a lower
+revision is older content whatever its other parts say. When a request does not match the worker's current
 token for that time, the server compares them: an older token gets **410**
 (the client re-reads metadata), a token the worker has not loaded yet gets
 **503** with `Retry-After: 5` (another worker is ahead; retry). Two chain
@@ -122,7 +129,7 @@ The client smooths on the GPU instead.
 | Channel | Meaning |
 |---|---|
 | R | N0Q code `v`; `dBZ = v * 0.5 - 32`; `v = 0` is dry |
-| G | Flags, only where `v > 0`: 1 snow, 2 satellite estimate, 4 model fill, 8 nowcast |
+| G | Flags. Wet pixels (`v > 0`): 1 snow, 2 satellite estimate, 4 model fill, 8 nowcast. Dry pixels: only 2 or 4, where no radar region covers the pixel (content revision 1; 0 before) |
 | B | 0 |
 | A | 255 data (dry included); 0 no data at all, with R = G = 0 |
 
@@ -141,6 +148,14 @@ would blend codes across the dry/wet edge and across flags.
 - **Model** marks pixels no enabled radar region covers; their value is
   model precipitation converted to dBZ.
 - **Nowcast** marks every wet pixel of a nowcast frame.
+- **Coverage** (content revision 1): satellite and model flags are on every
+  valid pixel, dry ones included, so `G & 6 != 0` (or A = 0) means "no
+  ground radar here". A client can draw a radar coverage mask from this
+  alone. Snow and nowcast stay on wet pixels only. Provenance is decided
+  per frame from the regions that have data in it: a radar region missing
+  from a frame leaves its ground to the satellite or the model in that
+  frame. A nowcast frame carries the regions of the observation it was
+  extrapolated from.
 
 When no model is loaded, pixels outside radar coverage are no data (A = 0);
 with a model they are data (dry or wet).
@@ -178,8 +193,10 @@ Two consequences, accepted by the owner:
 - **Regional models enter past tokens unpinned** if they are enabled
   later (see "Frame tokens"): only IFS is copied.
 
-Uniformly dry tiles and tiles with no data at all are fixed byte strings;
-both are a few hundred bytes.
+Uniformly dry tiles (one per coverage flag value: covered, satellite,
+model) and tiles with no data at all are fixed byte strings; each is a few
+hundred bytes. A dry tile across a coverage edge is encoded per tile; its
+G plane is two flat areas and compresses to about the same size.
 
 ## Colour tables
 
@@ -302,7 +319,40 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
   for another version, and the pair ending at it is 503 until its entry
   arrives.
 - `RADAR_DATA_FORMAT_VERSION` is also the `v1` path segment. Bump it on any
-  change to the byte layout, flags, token grammar or geometry inputs.
+  change that a v1 client cannot ignore: the byte layout, the meaning of a
+  flag bit, the token grammar of existing parts or the geometry inputs.
+  Bumping it breaks proxies that route only `/v2/radar/data/v1/` and
+  clients that accept only `format_version: 1`.
+- `RADAR_DATA_CONTENT_REVISION` (the `k` token part and
+  `content_revision`) covers additive changes that v1 clients can ignore.
+  Bump it whenever the bytes of a frame change for the same frame content,
+  so the new tiles get new URLs and never mix with cached immutable ones.
+
+## Content revisions
+
+| Revision | Since | Change |
+|---|---|---|
+| 0 | format v1 | Flags only on wet pixels |
+| 1 | 2026-12 | Satellite/model flags on dry pixels too (radar coverage mask); `k1` in every token |
+
+Revision 1 rollout notes:
+
+- A v1 client that reads only the snow bit and alpha (the site before the
+  coverage mask) draws revision 1 tiles exactly as revision 0 tiles: dry
+  stays dry, the snow bit is unchanged.
+- The `k1` part changes every token at once, past frames included (their
+  pinned IFS part stays). Tiles of revision 0 stay in caches under the old
+  URLs; requests for them get 410 (older content), and the client re-reads
+  metadata. One extra metadata reload per open map at deploy time.
+- Renderers of two revisions behind one router answer each other's tokens
+  with 410 (older) or 503 (newer), as for a model update. Roll all
+  renderers together; the router itself has no radar data code.
+- Motion tiles keep their bytes; their URLs change with the frame tokens.
+- A client must draw a coverage mask only when `content_revision >= 1`:
+  with revision 0 a dry pixel says nothing about coverage.
+- Cost: dry tiles that touch uncovered ground are no longer the shared
+  constant tile. They are rendered once per frame and cached like wet
+  tiles (provenance is cached per tile and region set).
 
 ## Owner decisions (2026-12-04)
 

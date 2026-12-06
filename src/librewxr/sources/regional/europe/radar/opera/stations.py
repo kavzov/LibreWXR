@@ -11,11 +11,15 @@ suppression across the entire LAEA grid bbox.  Regenerate this list by
 downloading ``Data/OPERA_RADARS_DB_<date>.json`` from the OPERA Database
 page and filtering on ``status="1"``.
 
-Range override: European C-band radars in the OPERA network detect
-precipitation out to ~300 km — using the 240 km default leaves gaps
-around peripheral stations (Iceland, Ireland) where OPERA still has
-data but the coverage mask says "not covered," causing visible
-ECMWF/OPERA overlap seams.
+Range override: 200 km. European C-band radars in the OPERA network
+detect precipitation out to ~300 km, but far from the radar the beam
+overshoots low cloud and snow, and OPERA's nodata reads as dry. A pixel
+inside the circle is "covered": the composite shows OPERA there (dry
+included), and the radar data tiles show it as radar. Outside the
+circle the satellite estimate (RRQPE, 58°S–68°N) or the model fills
+the pixels where OPERA is dry; wet OPERA pixels stay. The circle was
+300 km until 2026-12; 200 km keeps the "radar" area to where the
+radar sees the ground well.
 """
 from __future__ import annotations
 
@@ -239,5 +243,5 @@ STATION_MAP: dict[str, list[tuple[float, float]]] = {
 }
 
 RANGE_OVERRIDES: dict[str, float] = {
-    "OPERA": 300.0,
+    "OPERA": 200.0,
 }
