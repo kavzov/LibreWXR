@@ -12,9 +12,19 @@ from pathlib import Path
 import numpy as np
 
 from librewxr.data.memmap_guard import atomic_memmap_write
-from librewxr.data.pinned_model import PinnedModel, find_pinned_files, pin_file_stem
+from librewxr.data.pinned_model import (
+    SNOW_FILE_DTYPES,
+    PinnedModel,
+    find_pinned_files,
+    pin_file_stem,
+    pinned_snow_kind,
+    snow_file_kind,
+)
 
 logger = logging.getLogger(__name__)
+
+# Pinned snow file kind -> key of its descriptor in a frame's state entry.
+_STATE_SNOW_KEYS = {"snowratio": "snow_ratio", "snow": "snow"}
 
 
 @dataclass
@@ -148,7 +158,10 @@ class FrameStore:
 
             try:
                 precip = reopen(precip_path, np.uint8)
-                snow = reopen(snow_path, np.bool_)
+                snow = (
+                    None if snow_path is None
+                    else reopen(snow_path, SNOW_FILE_DTYPES[pinned_snow_kind(snow_path)])
+                )
             except OSError:
                 precip = None
             if precip is not None:
@@ -169,9 +182,11 @@ class FrameStore:
         )
         snow_map = None
         if snow is not None:
+            kind = snow_file_kind(snow)
             snow_map = atomic_memmap_write(
-                Path(f"{stem}_snow.dat"), np.ascontiguousarray(snow, dtype=np.bool_),
-                what=f"pinned model {timestamp}/snow",
+                Path(f"{stem}_{kind}.dat"),
+                np.ascontiguousarray(snow, dtype=SNOW_FILE_DTYPES[kind]),
+                what=f"pinned model {timestamp}/{kind}",
             )
         return PinnedModel(token, int(source_time), precip_map, snow_map)
 
@@ -646,7 +661,12 @@ def _model_state(model: PinnedModel) -> dict:
         "token": model.token,
         "source_time": model.source_time,
         "precip": descriptor(model.precip),
-        "snow": None if model.snow is None else descriptor(model.snow),
+        # A snow fraction goes under its own key, so code that predates it
+        # reads no snow (rain) after a rollback instead of uint8 as bool.
+        **(
+            {"snow": None} if model.snow is None
+            else {_STATE_SNOW_KEYS[snow_file_kind(model.snow)]: descriptor(model.snow)}
+        ),
     }
 
 
@@ -673,7 +693,7 @@ def _reopen_model(
             shape=tuple(shape),
         )
 
-    snow_info = info.get("snow")
+    snow_info = info.get("snow_ratio") or info.get("snow")
     return PinnedModel(
         token=info["token"],
         source_time=int(info["source_time"]),

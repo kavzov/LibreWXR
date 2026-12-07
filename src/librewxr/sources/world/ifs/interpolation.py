@@ -3,8 +3,8 @@
 """Optical-flow temporal interpolation for ECMWF IFS hourly grids.
 
 Adapter around the shared ``nwp_interpolation`` helper that the
-regional NWP sources also use. Only precipitation and its categorical snow
-mask are interpolated; native physical weather fields remain on their actual
+regional NWP sources also use. Only precipitation and its snow fraction
+are interpolated; native physical weather fields remain on their actual
 valid times and are interpolated after spatial sampling by ``ECMWFGrid``.
 """
 from __future__ import annotations
@@ -55,7 +55,7 @@ def interpolate_timesteps(
         for ts, frame in precip_frames.items()
     }
     snow_by_ts = {
-        ts: frame.snow_mask
+        ts: _as_snow_fraction(frame.snow_mask)
         for ts, frame in precip_frames.items()
         if frame.snow_mask is not None
     }
@@ -65,6 +65,7 @@ def interpolate_timesteps(
         snow_by_ts if len(snow_by_ts) == len(precip_by_ts) else None,
         target_interval_seconds=interval_seconds,
         log_label="ECMWF interpolation",
+        snow_fraction=True,
     )
 
     result = dict(timesteps)
@@ -77,9 +78,13 @@ def interpolate_timesteps(
             if aug_snow is not None
             else (original.snow_mask if original is not None else None)
         )
-        # IFS expects snow to be bool; the shared helper preserves bool
-        # dtype if input was bool, so this is just defensive.
-        if snow is not None and snow.dtype != np.bool_:
-            snow = snow.astype(bool)
         result[ts] = WeatherFrame(timestamp=ts, fields=fields, snow_mask=snow)
     return result
+
+
+def _as_snow_fraction(snow: np.ndarray) -> np.ndarray:
+    """uint8 snow fraction; a legacy boolean mask becomes 0 / 255."""
+
+    if snow.dtype == np.bool_:
+        return snow.astype(np.uint8) * np.uint8(255)
+    return snow
