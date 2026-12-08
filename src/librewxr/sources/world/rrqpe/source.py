@@ -13,6 +13,14 @@ scan matches — the region is simply absent from that frame, so the
 fetcher's carry-forward covers up to two intervals and tiles then fall
 through to NWP fill, the correct degradation for a stale store.
 
+Each served frame names its scan as a ``RadarObservation`` dated on the
+frame timeline: the scan time plus ``RRQPE_LAG_SECONDS``, so the exact
+match of a slot carries the slot's own time.  Frame slots finer than the
+600 s scan cadence repeat a scan, and the match tolerance can serve a
+neighbouring scan across a NOAA gap; the observation time says so, and
+radar motion tiles move a repeated scan by zero and a changed scan by the
+real time between the two scans.
+
 The scan store is refreshed lazily on the newest-slot request of each
 fetch cycle: the fetch protocol is per (region, ts), but the scan store
 is a bulk S3 download that must only run once per cycle (the grid's own
@@ -24,13 +32,12 @@ import logging
 import time
 from datetime import datetime, timezone
 
-import numpy as np
-
 from librewxr.config import settings
 from librewxr.data import fetch_slots
 from librewxr.data.regions import RegionDef
+from librewxr.sources._base import RadarObservation
 
-from .grid import RRQPEGrid, SCAN_INTERVAL_SECONDS
+from .grid import RRQPE_LAG_SECONDS, RRQPEGrid, SCAN_INTERVAL_SECONDS
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +52,7 @@ class RRQPESource:
 
     async def fetch_frame(
         self, region: RegionDef, minutes_ago: int,
-    ) -> np.ndarray | None:
+    ) -> RadarObservation | None:
         """Serve the constant-shift scan for the frame ``minutes_ago`` back.
 
         The newest-slot request (``minutes_ago == 0``, or the lagged
@@ -67,7 +74,7 @@ class RRQPESource:
 
     async def fetch_archive_frame(
         self, region: RegionDef, when: datetime,
-    ) -> np.ndarray | None:
+    ) -> RadarObservation | None:
         """Serve the constant-shift scan for an archive frame timestamp."""
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
@@ -93,15 +100,21 @@ class RRQPESource:
         except Exception:
             logger.exception("RRQPE scan-store refresh failed")
 
-    def _serve(self, region: RegionDef, ts: int) -> np.ndarray | None:
-        """The uint8 dBZ-encoded frame for the constant-shift match, or None."""
+    def _serve(self, region: RegionDef, ts: int) -> RadarObservation | None:
+        """The uint8 dBZ-encoded scan for the constant-shift match, or None.
+
+        The observation time is the scan time on the frame timeline (scan +
+        ``RRQPE_LAG_SECONDS``): ``ts`` for the exact match, earlier for a
+        repeated or older scan, later for a newer neighbour served across a
+        missing scan.
+        """
         match = self._grid.match_timestamp(ts)
         if match is None:
             return None
         frame = self._grid.frame_at(match)
         if frame is None:
             return None
-        return frame
+        return RadarObservation(frame, int(match) + RRQPE_LAG_SECONDS)
 
     async def close(self) -> None:
         """Release the scan store (memmaps + HTTP client)."""

@@ -243,9 +243,16 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   (the full Jacobian of the region grid, so LAEA and transverse Mercator
   regions turn correctly); no optical flow runs per request.
 - **Which flow.** A past pair takes the flow recorded when `frame1` was the
-  newest observation, scaled by the regions' observation times (a repeated
-  scan moves by zero). A pair ending in a nowcast frame takes the flow its
-  anchor was extrapolated with, scaled by the step.
+  newest observation. The flow is scaled by the span between the region's
+  observation times in the two frames, not by the frame step. RRQPE scans
+  every 600 s, so every second 5-min frame repeats a scan. A repeated scan
+  moves by zero (A = 255), and the next new scan moves by its full 600 s.
+  A region without observation times in both frames uses the frame step.
+  A pair ending in a nowcast frame takes the flow its anchor was
+  extrapolated with, scaled by the step.
+- **Range.** At z7 a 600 s span stays inside ±31.75 px up to about 130 km/h
+  at 55° N. After a missed RRQPE scan one pair can span 900–1,200 s. In a
+  strong flow its vectors then reach the limit and are shortened.
 - **Immutability.** The ring never rewrites an entry for the same frame
   content, and it only ever records the pipeline's newest frame. A merge
   into the newest frame changes its token, and the next cycle replaces its

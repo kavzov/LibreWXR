@@ -1237,6 +1237,9 @@ class NowcastGenerator:
         stale latest observations and gaps over two native/fetch intervals
         cannot establish motion. Coarse-cadence sources still prefer one full
         native interval; a closer distinct pair remains a usable fallback.
+        Their newest slot may repeat a scan up to two native intervals old,
+        or carry a neighbour scan up to one native interval newer than the
+        slot (RRQPE's match across a missing scan).
         """
         from librewxr.data.regions import REGIONS as _ALL_REGIONS
 
@@ -1248,7 +1251,7 @@ class NowcastGenerator:
             region_def = _ALL_REGIONS.get(name)
             native = region_def.native_interval_seconds if region_def else 0
             cadence = max(interval, native)
-            if observed is None or not 0 <= latest.timestamp - observed <= 2 * interval:
+            if observed is None or not -native <= latest.timestamp - observed <= 2 * cadence:
                 prev_regions.pop(name, None)
                 continue
             candidates = []

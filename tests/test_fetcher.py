@@ -576,6 +576,26 @@ class TestCarryForward:
         assert ts not in fetcher._carried_regions
 
     @pytest.mark.asyncio
+    async def test_repeat_within_the_native_interval_is_not_carried(self, small_region):
+        """A source slower than the slot cadence (RRQPE scans every 600 s)
+        repeats its newest scan for less than one native interval: no other
+        product belongs to that slot, so it is not re-fetched.  A scan one
+        native interval old or older still waits for its own product."""
+        from librewxr.sources._base import RadarObservation
+        from unittest.mock import AsyncMock
+        region = replace(small_region, native_interval_seconds=600)
+        store = FrameStore()
+        fetcher, source = _build_fetcher(store, TileCache(max_mb=1), None, region)
+        data = np.full((32, 32), 100, dtype=np.uint8)
+        source.fetch_frame = AsyncMock(return_value=RadarObservation(data, 1000))
+        await fetcher._fetch_timestamps([(1300, "live", 0)])
+        assert (await store.get_frame(1300)).observation_time("TESTREG") == 1000
+        assert not fetcher._carried_regions
+        await fetcher._fetch_timestamps([(1600, "live", 0)])
+        assert (await store.get_frame(1600)).observation_time("TESTREG") == 1000
+        assert fetcher._carried_regions == {1600: {"TESTREG"}}
+
+    @pytest.mark.asyncio
     async def test_silent_drop_carries_forward_from_prev_frame(
         self, small_region,
     ):
@@ -772,6 +792,24 @@ class TestCarryForwardRefetch:
         restored = await store.get_frame(ts)
         assert restored.regions["TESTREG"][0, 0] == 111
         assert restored.observation_time("TESTREG") == ts
+
+    @pytest.mark.asyncio
+    async def test_restart_keeps_a_native_repeat_final(self, monkeypatch, small_region):
+        """After a restart a stored sub-native repeat is not re-fetched."""
+        from librewxr.data.regions import REGIONS
+        region = replace(small_region, native_interval_seconds=600)
+        monkeypatch.setitem(REGIONS, region.name, region)
+        fetcher, source, store, clock, interval = self._clocked_fetcher(monkeypatch, region)
+        ts = int(clock["now"])
+        await store.add_frame(RadarFrame(
+            ts, {"TESTREG": np.full((32, 32), 77, dtype=np.uint8)},
+            observed_at={"TESTREG": ts - 300},
+        ))
+        source.fill_value = 111
+        await fetcher._fetch_all_frames()
+        kept = await store.get_frame(ts)
+        assert kept.regions["TESTREG"][0, 0] == 77
+        assert kept.observation_time("TESTREG") == ts - 300
 
     @pytest.mark.asyncio
     async def test_successful_refetch_clears_the_retry(

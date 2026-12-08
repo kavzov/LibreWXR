@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import time
@@ -25,12 +26,14 @@ from librewxr.tiles.coordinates import COMPOSITE_HEIGHT, COMPOSITE_WIDTH
 from librewxr.tiles.radar_data import clear_radar_provenance_cache
 from librewxr.tiles.radar_motion import (
     MOTION_CODEC,
+    MOTION_STEP,
     MOTION_TILE_SIZE,
     RegionMotion,
     _region_coords,
     _tile_lonlat,
     encode_motion_png,
     motion_vectors,
+    render_radar_motion_tile,
 )
 
 IMMUTABLE = "public, max-age=31536000, immutable"
@@ -397,6 +400,203 @@ def test_merge_while_the_ring_lags_the_frames(motion_api):
     response = client.get(_motion_url(frames[0], frames[1], *KENTUCKY))
     assert response.status_code == 200, response.text
     _assert_error(client.get(_motion_url(frames[1], frames[2], *KENTUCKY)), 503)
+
+
+# --- observation times: RRQPE scans every 600 s, OPERA every 300 s ---------
+
+# z5 tile over eastern Poland (OPERA) and Belarus (RRQPE).
+SCAN_TILE = (5, 18, 10)
+SCAN_FLOWS = {"OPERA": (4.0, -2.0), "RRQPE": (0.5, 0.25)}
+
+
+@contextlib.contextmanager
+def _scan_api(monkeypatch, rrqpe_observed):
+    """Three past OPERA + RRQPE frames and one nowcast frame.
+
+    OPERA frames are dated at their slots; ``rrqpe_observed(slot)`` dates
+    the RRQPE scan of each past slot. OPERA covers 200 km around its real
+    stations, as in production, so RRQPE claims the east of the tile. The
+    route reads only region names, so the region arrays are tiny; the ring
+    carries the full grid shapes.
+    """
+    from librewxr.data import coverage
+    from librewxr.sources.regional.europe.radar.opera.stations import (
+        RANGE_OVERRIDES,
+        STATION_MAP,
+    )
+
+    monkeypatch.setattr(coverage, "_COVERAGE_MASKS", dict(coverage._COVERAGE_MASKS))
+    coverage.build_coverage_masks(
+        {"OPERA": STATION_MAP["OPERA"]}, range_overrides=dict(RANGE_OVERRIDES),
+    )
+    frames = FrameStore(max_frames=12)
+    # A whole 600 s scan slot, so the first past slot starts a new scan.
+    ts = int(time.time()) // 600 * 600
+    times = [ts - 2 * INTERVAL, ts - INTERVAL, ts]
+    tiny = {name: np.zeros((4, 4), dtype=np.uint8) for name in SCAN_FLOWS}
+    for t in times:
+        asyncio.run(frames.add_frame(RadarFrame(
+            timestamp=t, regions=dict(tiny),
+            observed_at={"OPERA": t, "RRQPE": rrqpe_observed(t)},
+        )))
+    nowcast = NowcastStore()
+    asyncio.run(nowcast.replace_all(
+        [NowcastFrame(timestamp=ts + INTERVAL, regions=dict(tiny))], anchor=(ts, 1),
+    ))
+    shapes = {name: (REGIONS[name].height, REGIONS[name].width) for name in SCAN_FLOWS}
+    for t in times[1:]:
+        asyncio.run(nowcast.record_motion(
+            t, 1, INTERVAL,
+            {name: _uniform_flow(*flow) for name, flow in SCAN_FLOWS.items()}, shapes,
+        ))
+    monkeypatch.setattr(settings, "nowcast_enabled", True)
+    for name, value in {
+        "frame_store": frames, "tile_cache": TileCache(max_mb=20), "ecmwf_grid": None,
+        "nwp_chain": None, "nowcast_store": nowcast,
+        "enabled_regions": list(SCAN_FLOWS), "precip_mask": None, "satellite_grids": {},
+    }.items():
+        monkeypatch.setattr(routes, name, value)
+    clear_radar_provenance_cache()
+    app = FastAPI()
+    app.include_router(routes.router)
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            yield {"client": client, "ts": ts}
+    finally:
+        nowcast.cleanup()
+        clear_radar_provenance_cache()
+
+
+def _scan_tiles(monkeypatch, rrqpe_observed) -> list[bytes]:
+    """Motion tiles of both past pairs."""
+    with _scan_api(monkeypatch, rrqpe_observed) as api:
+        frames = _frames(api)
+        bodies = []
+        for frame0, frame1 in zip(frames[:2], frames[1:3]):
+            response = api["client"].get(_motion_url(frame0, frame1, *SCAN_TILE))
+            assert response.status_code == 200, response.text
+            bodies.append(response.content)
+        return bodies
+
+
+def _scan_tile(opera: float, rrqpe: float) -> bytes:
+    """The tile of uniform flows moved by ``opera``/``rrqpe`` ring intervals."""
+    factors = {"OPERA": opera, "RRQPE": rrqpe}
+    regions = [
+        (region, RegionMotion(
+            flow=_uniform_flow(*SCAN_FLOWS[region.name]),
+            shape=(region.height, region.width), factor=factors[region.name],
+        ))
+        for region in routes.overlapping_regions(*SCAN_TILE, list(SCAN_FLOWS))
+    ]
+    assert [region.name for region, _ in regions] == ["OPERA", "RRQPE"]
+    return render_radar_motion_tile(regions, *SCAN_TILE)
+
+
+def test_a_repeated_scan_stays_and_a_new_scan_moves_its_whole_span(monkeypatch):
+    # RRQPE: slot t0 has scan A, t0 + 300 repeats A, t0 + 600 has scan B.
+    repeat, change = _scan_tiles(monkeypatch, lambda t: t - t % 600)
+    assert repeat == _scan_tile(1.0, 0.0)
+    assert change == _scan_tile(1.0, 2.0)
+    # The repeat stops only the RRQPE pixels; OPERA keeps its bytes. Every
+    # pixel is known (A = 255): the client draws a still RRQPE field.
+    still, slotted = _rgba(repeat), _rgba(_scan_tile(1.0, 1.0))
+    assert (still[..., 3] == 255).all()
+    zero = (still[..., 0] == MOTION_CODEC.bias) & (still[..., 1] == MOTION_CODEC.bias)
+    same = (still == slotted).all(axis=-1)
+    assert (zero | same).all()
+    assert (zero & ~same).any() and (same & ~zero).any()
+    dx, dy = _decode(_rgba(change))
+    dx1, dy1 = _decode(slotted)
+    moved = zero & ~same
+    np.testing.assert_allclose(dx[moved], 2 * dx1[moved], atol=MOTION_STEP)
+    np.testing.assert_allclose(dy[moved], 2 * dy1[moved], atol=MOTION_STEP)
+
+
+@pytest.mark.parametrize("rrqpe_observed", [lambda t: t, lambda t: None])
+def test_slot_dated_and_undated_scans_keep_the_slot_motion(monkeypatch, rrqpe_observed):
+    # Before RRQPE named its scans every pair moved one slot interval; an
+    # unknown observation time still does.
+    assert _scan_tiles(monkeypatch, rrqpe_observed) == [_scan_tile(1.0, 1.0)] * 2
+
+
+def test_rrqpe_scan_times_reach_the_motion_route_through_the_state(tmp_path, monkeypatch):
+    """Pipeline: the RRQPE source dates each 300 s slot by its 600 s scan.
+    Render worker: ``state.json`` brings those times with the frames and
+    the ring, and the route moves a repeated scan by zero and the next scan
+    by its whole span."""
+    from datetime import datetime, timezone
+
+    from librewxr.data.master_state import apply_state, dump_state, load_state
+    from librewxr.sources.world.rrqpe.grid import RRQPE_LAG_SECONDS, RRQPEGrid
+    from librewxr.sources.world.rrqpe.source import RRQPESource
+
+    grid = RRQPEGrid(downsample=4)
+    t2 = int(time.time()) // 600 * 600
+    t0 = t2 - 600
+    for scan in (t0, t2):
+        grid._timesteps[scan - RRQPE_LAG_SECONDS] = np.full(grid.effective_shape, 99, np.uint8)
+    grid._sorted_timestamps = sorted(grid._timesteps)
+    source = RRQPESource(grid)
+    region = REGIONS["RRQPE"]
+    shape = (region.height, region.width)
+
+    cache = tmp_path / "cache"
+    frames = FrameStore(max_frames=12, cache_dir=cache)
+    nowcast = NowcastStore(cache_dir=cache)
+    worker_frames, worker_nowcast = FrameStore(), NowcastStore()
+    try:
+        for slot in (t0, t0 + INTERVAL, t2):
+            when = datetime.fromtimestamp(slot, tz=timezone.utc)
+            scan = asyncio.run(source.fetch_archive_frame(region, when))
+            asyncio.run(frames.add_frame(RadarFrame(
+                slot, {"RRQPE": scan.data}, {"RRQPE": scan.observed_at},
+            )))
+            if slot > t0:
+                asyncio.run(nowcast.record_motion(
+                    slot, frames.frame_version(slot), INTERVAL,
+                    {"RRQPE": _uniform_flow(0.5, 0.25)}, {"RRQPE": shape},
+                ))
+        asyncio.run(nowcast.replace_all(
+            [NowcastFrame(t2 + INTERVAL, {"RRQPE": np.zeros((4, 4), np.uint8)})],
+            anchor=(t2, frames.frame_version(t2)),
+        ))
+        dump_state({"frame_store": frames, "nowcast_store": nowcast}, cache)
+        assert sorted(apply_state(load_state(cache), {
+            "frame_store": worker_frames, "nowcast_store": worker_nowcast,
+        })) == ["frame_store", "nowcast_store"]
+        observed = [
+            asyncio.run(worker_frames.get_frame(slot)).observation_time("RRQPE")
+            for slot in (t0, t0 + INTERVAL, t2)
+        ]
+        assert observed == [t0, t0, t2]
+
+        monkeypatch.setattr(settings, "nowcast_enabled", True)
+        for name, value in {
+            "frame_store": worker_frames, "tile_cache": TileCache(max_mb=20),
+            "ecmwf_grid": None, "nwp_chain": None, "nowcast_store": worker_nowcast,
+            "enabled_regions": ["RRQPE"], "precip_mask": None, "satellite_grids": {},
+        }.items():
+            monkeypatch.setattr(routes, name, value)
+        clear_radar_provenance_cache()
+        app = FastAPI()
+        app.include_router(routes.router)
+        tile = (5, 19, 10)  # central Russia: RRQPE only
+        with TestClient(app, raise_server_exceptions=False) as client:
+            tokens = _frames({"client": client})
+            repeat = client.get(_motion_url(tokens[0], tokens[1], *tile))
+            change = client.get(_motion_url(tokens[1], tokens[2], *tile))
+        assert repeat.status_code == 200 and change.status_code == 200
+        still = _rgba(repeat.content)
+        assert (still[..., 3] == 255).all()
+        assert (still[..., :2] == MOTION_CODEC.bias).all()
+        assert change.content == render_radar_motion_tile(
+            [(region, RegionMotion(_uniform_flow(0.5, 0.25), shape, 2.0))], *tile,
+        )
+    finally:
+        for store in (worker_nowcast, nowcast):
+            store.cleanup()
+        clear_radar_provenance_cache()
 
 
 def test_kentucky_tile_is_in_uscomp():

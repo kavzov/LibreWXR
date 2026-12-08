@@ -6,6 +6,7 @@ import pytest
 
 from librewxr.config import settings
 from librewxr.data.nowcast import NowcastGenerator, NowcastStore
+from librewxr.data.regions import REGIONS, RegionDef
 from librewxr.data.store import RadarFrame
 
 
@@ -63,6 +64,42 @@ async def test_gap_is_scaled_by_source_time_not_slot_time():
     [frame(1000, 1300, 100), frame(1300, 1000, 104)],
 ])
 async def test_unknown_repeated_stale_or_unbounded_pair_is_not_used(frames):
+    previous, scales = await pairs(frames)
+    assert previous == {}
+    assert scales == {}
+
+
+@pytest.fixture
+def scan_cadence(monkeypatch):
+    """TEST as a source that scans every 600 s under 300 s slots (RRQPE)."""
+    monkeypatch.setitem(REGIONS, 'TEST', RegionDef(
+        name='TEST', west=0.0, east=24.0, south=0.0, north=12.0,
+        pixel_size=0.1, group='TEST', native_interval_seconds=600,
+    ))
+
+
+@pytest.mark.parametrize('frames, prior', [
+    # The newest slot repeats the last scan.
+    ([frame(1000, 1000, 100), frame(1300, 1000, 100), frame(1600, 1600, 108),
+      frame(1900, 1600, 108)], 1),
+    # A missing scan: the newest slot repeats a scan 900 s old.
+    ([frame(400, 400, 92), frame(700, 400, 92), frame(1000, 1000, 100),
+      frame(1300, 1000, 100), frame(1600, 1000, 100), frame(1900, 1000, 100)], 1),
+    # A missing scan: the newest slot takes the newer neighbour scan.
+    ([frame(1000, 1000, 100), frame(1300, 1000, 100), frame(1600, 1600, 108),
+      frame(1900, 2200, 112)], 2),
+])
+async def test_slow_source_pairs_the_scans_around_repeated_slots(scan_cadence, frames, prior):
+    previous, scales = await pairs(frames)
+    assert previous['TEST'] is frames[prior].regions['TEST']
+    assert scales == {'TEST': 0.5}  # 600 s between the scans, per 300 s
+
+
+@pytest.mark.parametrize('frames', [
+    [frame(0, 0, 96), frame(600, 600, 100), frame(1900, 600, 100)],  # 1300 s old
+    [frame(1000, 1000, 100), frame(1300, 2000, 104)],  # 700 s ahead
+])
+async def test_slow_source_still_drops_stale_or_misdated_scans(scan_cadence, frames):
     previous, scales = await pairs(frames)
     assert previous == {}
     assert scales == {}

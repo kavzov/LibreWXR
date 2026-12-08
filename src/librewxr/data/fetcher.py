@@ -42,6 +42,21 @@ class _RadarFetchTimeout(TimeoutError):
     """The pipeline's deadline expired while fetching a radar source."""
 
 
+def _awaits_own_product(region: RegionDef | None, slot: int, observed: int | None) -> bool:
+    """Whether a slot's copy of a region still waits for the slot's own product.
+
+    Unknown provenance and an older product wait: the fetcher re-fetches
+    them while the slot is inside the recovery window.  A source slower than
+    the slot cadence (RRQPE scans every 600 s, slots come every 300 s)
+    repeats its newest product for less than one native interval; no other
+    product belongs to that slot, so it does not wait.
+    """
+    if observed is None:
+        return True
+    native = region.native_interval_seconds if region is not None else 0
+    return observed < slot and slot - observed >= native
+
+
 class RadarFetcher:
     """Background task that periodically fetches radar frames."""
 
@@ -704,8 +719,9 @@ class RadarFetcher:
                 frame = await self._store.get_frame(ts)
                 pending = {
                     name for name in frame.regions
-                    if frame.observation_time(name) is None
-                    or frame.observation_time(name) < ts
+                    if _awaits_own_product(
+                        REGIONS.get(name), ts, frame.observation_time(name),
+                    )
                 }
                 if pending:
                     self._carried_regions.setdefault(ts, set()).update(pending)
@@ -863,7 +879,7 @@ class RadarFetcher:
 
             frames_by_ts[ts][region.name] = result
 
-            if observation_times[ts][region.name] < ts:
+            if _awaits_own_product(region, ts, observation_times[ts][region.name]):
                 self._carried_regions.setdefault(ts, set()).add(region.name)
                 continue
             # Real data landed — retire any carry-forward provenance so
