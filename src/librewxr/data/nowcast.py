@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import logging
 import math
 import os
@@ -413,6 +414,20 @@ class NowcastStore:
             os.replace(staged, final)
             return np.memmap(final, dtype=data.dtype, mode="r", shape=data.shape)
         return self._to_memmap(name, data)
+
+    @contextlib.asynccontextmanager
+    async def files_held(self):
+        """Keep the store's files in place while a state snapshot links them.
+
+        ``replace_all``, ``replace_flows``, ``replace_nwp_flow`` and
+        ``update_animation`` delete or rewrite files under fixed names, so
+        a snapshot building its generation at that moment lost a file
+        (``FileNotFoundError``) or linked content newer than its state.
+        They take the same lock; the generator's heavy work runs outside it
+        and only its swap waits.
+        """
+        async with self._lock:
+            yield
 
     async def prune_orphan_files(self) -> tuple[int, int]:
         """Remove old generations only after a fresh snapshot is published."""
