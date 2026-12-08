@@ -40,6 +40,21 @@ MASK_RESOLUTION_DEG = 0.05
 # Station coverage mask cache: region name -> (mask, west, south, dx, dy)
 _COVERAGE_MASKS: dict[str, tuple[np.ndarray, float, float, float, float]] = {}
 
+# Signed coverage margin on the same grid: region name -> (margin, west,
+# south, dx, dy).  Station regions store ``range_km - distance_km`` to the
+# nearest station (km, >= 0 inside); polygon regions store ``mask - 0.5``.
+# ``sample_coverage`` interpolates it bilinearly, so the coverage edge is a
+# smooth curve instead of the 0.05° cell staircase of the boolean mask.
+_COVERAGE_MARGINS: dict[str, tuple[np.ndarray, float, float, float, float]] = {}
+
+# Effective range of a station region where the model expects snow:
+# region name -> margin (km) a pixel needs to stay covered in snow, i.e.
+# ``range_km - snow_range_km``.  Set by ``set_snow_ranges``.
+_SNOW_MARGINS_KM: dict[str, float] = {}
+
+# Station range used to build each station region's margin (km).
+_COVERAGE_RANGES_KM: dict[str, float] = {}
+
 
 def _build_region_mask(
     region: RegionDef,
@@ -66,17 +81,22 @@ def _build_region_mask(
 
     lat_grid, lon_grid = np.meshgrid(lat_axis, lon_axis, indexing="ij")
 
-    mask = np.zeros((ny, nx), dtype=bool)
-    range_km_sq = range_km * range_km
+    nearest_sq = np.full((ny, nx), np.inf, dtype=np.float64)
 
     for st_lat, st_lon in stations:
         dlat_km = (lat_grid - st_lat) * 111.0
         # Use station's own latitude for cos factor (good enough within 240 km).
         dlon_km = (lon_grid - st_lon) * 111.0 * math.cos(math.radians(st_lat))
         d2 = dlat_km * dlat_km + dlon_km * dlon_km
-        mask |= d2 <= range_km_sq
+        np.minimum(nearest_sq, d2, out=nearest_sq)
+
+    mask = nearest_sq <= range_km * range_km
+    # Far cells keep a finite margin so bilinear sampling stays finite.
+    margin = np.maximum(range_km - np.sqrt(nearest_sq), -10_000.0).astype(np.float32)
 
     _COVERAGE_MASKS[region.name] = (mask, west, south, dx, dy)
+    _COVERAGE_MARGINS[region.name] = (margin, west, south, dx, dy)
+    _COVERAGE_RANGES_KM[region.name] = float(range_km)
     logger.debug(
         "coverage mask %s: %dx%d @ %.2f° (%d stations, %.1f%% covered)",
         region.name, ny, nx, MASK_RESOLUTION_DEG, len(stations),
@@ -137,6 +157,10 @@ def _build_region_polygon_mask(
     mask = canvas > 0
 
     _COVERAGE_MASKS[region.name] = (mask, west, south, dx, dy)
+    _COVERAGE_MARGINS[region.name] = (
+        mask.astype(np.float32) - np.float32(0.5), west, south, dx, dy,
+    )
+    _COVERAGE_RANGES_KM.pop(region.name, None)
     total_verts = sum(len(r) for r in rings)
     logger.debug(
         "coverage mask %s: %dx%d @ %.2f° (polygon, %d ring(s), "
@@ -204,8 +228,46 @@ def build_coverage_masks(
         _build_region_mask(region, stations, range_km)
 
 
-def sample_coverage(
+def _sample_margin(
     region_name: str, lat_grid: np.ndarray, lon_grid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Bilinear coverage margin and the in-bbox mask of each point.
+
+    Returns ``None`` when the region has no margin grid.  Points outside
+    the mask grid are reported out of bounds (never covered).
+    """
+    entry = _COVERAGE_MARGINS.get(region_name)
+    if entry is None:
+        return None
+    margin, west, south, dx, dy = entry
+    ny, nx = margin.shape
+    lat_b, lon_b = np.broadcast_arrays(lat_grid, lon_grid)
+
+    fx = (lon_b - west) / dx
+    fy = (lat_b - south) / dy
+    in_bounds = (fx >= 0) & (fx < nx) & (fy >= 0) & (fy < ny)
+
+    # Interpolate between cell centres; clamp at the grid edge.
+    gx = fx - 0.5
+    gy = fy - 0.5
+    x0f = np.floor(gx)
+    y0f = np.floor(gy)
+    wx = (gx - x0f).astype(np.float32)
+    wy = (gy - y0f).astype(np.float32)
+    x0 = np.clip(x0f, 0, nx - 1).astype(np.intp)
+    y0 = np.clip(y0f, 0, ny - 1).astype(np.intp)
+    x1 = np.clip(x0f + 1, 0, nx - 1).astype(np.intp)
+    y1 = np.clip(y0f + 1, 0, ny - 1).astype(np.intp)
+    top = margin[y0, x0] * (1 - wx) + margin[y0, x1] * wx
+    bottom = margin[y1, x0] * (1 - wx) + margin[y1, x1] * wx
+    return top * (1 - wy) + bottom * wy, in_bounds
+
+
+def sample_coverage(
+    region_name: str,
+    lat_grid: np.ndarray,
+    lon_grid: np.ndarray,
+    snow: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return a boolean array: True where the point is within radar range.
 
@@ -216,7 +278,21 @@ def sample_coverage(
     region's full bbox is treated as covered.  Still bbox-bounded so a
     tile straddling the region edge correctly hands off to the NWP
     chain outside.
+
+    The edge comes from the bilinear coverage margin, so it is a smooth
+    curve.  ``snow`` (bool, broadcast-compatible) marks points where the
+    model expects snow; a region with a snow range (``set_snow_ranges``)
+    covers those points only within that shorter range.
     """
+    sampled = _sample_margin(region_name, lat_grid, lon_grid)
+    if sampled is not None:
+        margin, in_bounds = sampled
+        covered = (margin >= 0) & in_bounds
+        snow_margin = _SNOW_MARGINS_KM.get(region_name)
+        if snow is not None and snow_margin is not None:
+            covered &= ~np.asarray(snow, dtype=bool) | (margin >= snow_margin)
+        return covered
+
     entry = _COVERAGE_MASKS.get(region_name)
     if entry is None:
         region = REGIONS.get(region_name)
@@ -241,6 +317,61 @@ def sample_coverage(
     row_c = np.clip(row, 0, ny - 1)
     result = mask[row_c, col_c]
     return result & in_bounds
+
+
+# ---------------------------------------------------------------------------
+# Shorter range in snow
+# ---------------------------------------------------------------------------
+# Far from a radar the lowest beam passes above shallow snow showers
+# (beam axis ~3.3-4.1 km at 175-200 km), and the composite reports them
+# as dry.  A region with a snow range hands the ring between the snow
+# range and its full range to the lower tiers where the model expects
+# snow; there its own wet pixels stay, like outside its range.
+
+
+def set_snow_ranges(snow_ranges: dict[str, float]) -> None:
+    """Install per-region snow ranges (km); call after the masks exist.
+
+    Only station regions with a known range take part.  A snow range at
+    or above the full range is ignored.
+    """
+    _SNOW_MARGINS_KM.clear()
+    for region_name, snow_range_km in snow_ranges.items():
+        range_km = _COVERAGE_RANGES_KM.get(region_name)
+        if range_km is None or region_name not in _COVERAGE_MARGINS:
+            logger.warning(
+                "snow range for %s ignored: no station coverage margin",
+                region_name,
+            )
+            continue
+        if not 0 < snow_range_km < range_km:
+            continue
+        _SNOW_MARGINS_KM[region_name] = float(range_km - snow_range_km)
+        logger.info(
+            "coverage %s: %.0f km, %.0f km in snow",
+            region_name, range_km, snow_range_km,
+        )
+
+
+def snow_ring_present(
+    region_names, lat_grid: np.ndarray, lon_grid: np.ndarray,
+) -> bool:
+    """Whether any point lies in the snow ring of one of the regions.
+
+    The snow ring is covered in rain and uncovered in snow; callers fetch
+    the model snow mask only when a tile touches it.
+    """
+    for name in region_names:
+        snow_margin = _SNOW_MARGINS_KM.get(name)
+        if snow_margin is None:
+            continue
+        sampled = _sample_margin(name, lat_grid, lon_grid)
+        if sampled is None:
+            continue
+        margin, in_bounds = sampled
+        if (in_bounds & (margin >= 0) & (margin < snow_margin)).any():
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +465,8 @@ def sample_feather(
 # Subdirectory of the cache dir holding the mask files.
 MASK_CACHE_DIRNAME = "coverage_masks"
 # Bump when the on-disk layout or the metadata schema changes.
-MASK_FORMAT_VERSION = 1
+# 2: adds the coverage margin grid (``<region>.margin.dat``) and ranges.
+MASK_FORMAT_VERSION = 2
 
 
 def _normalize_polygon(polygon) -> list[list[list[float]]]:
@@ -479,22 +611,31 @@ def save_masks(
     mask_dir.mkdir(parents=True, exist_ok=True)
 
     expected = set(_signature_regions(station_map, coverage_polygons))
-    if set(_COVERAGE_MASKS) != expected or set(_FEATHER_MASKS) != expected:
+    if (
+        set(_COVERAGE_MASKS) != expected
+        or set(_FEATHER_MASKS) != expected
+        or set(_COVERAGE_MARGINS) != expected
+    ):
         logger.warning(
-            "Skipping mask persistence: built masks (%d/%d regions) don't "
+            "Skipping mask persistence: built masks (%d/%d/%d regions) don't "
             "match the given parameters (%d regions)",
-            len(_COVERAGE_MASKS), len(_FEATHER_MASKS), len(expected),
+            len(_COVERAGE_MASKS), len(_FEATHER_MASKS), len(_COVERAGE_MARGINS),
+            len(expected),
         )
         return False
 
     regions: dict[str, dict] = {}
     for region_name, (mask, west, south, dx, dy) in _COVERAGE_MASKS.items():
         feather = _FEATHER_MASKS[region_name][0]
+        margin = _COVERAGE_MARGINS[region_name][0]
         _write_memmap_atomic(mask_dir / f"{region_name}.coverage.dat", mask)
         _write_memmap_atomic(mask_dir / f"{region_name}.feather.dat", feather)
+        _write_memmap_atomic(mask_dir / f"{region_name}.margin.dat", margin)
         regions[region_name] = {
             "coverage": {"shape": list(mask.shape), "dtype": str(mask.dtype)},
             "feather": {"shape": list(feather.shape), "dtype": str(feather.dtype)},
+            "margin": {"shape": list(margin.shape), "dtype": str(margin.dtype)},
+            "range_km": _COVERAGE_RANGES_KM.get(region_name),
             "west": west,
             "south": south,
             "dx": dx,
@@ -561,49 +702,50 @@ def load_masks(
 
     coverage_out: dict[str, tuple[np.ndarray, float, float, float, float]] = {}
     feather_out: dict[str, tuple[np.ndarray, float, float, float, float]] = {}
+    margin_out: dict[str, tuple[np.ndarray, float, float, float, float]] = {}
+    ranges_out: dict[str, float] = {}
     for region_name, info in manifest_regions.items():
         try:
-            cov_info = info["coverage"]
-            feat_info = info["feather"]
-            cov_shape = tuple(cov_info["shape"])
-            feat_shape = tuple(feat_info["shape"])
-            cov_dtype = np.dtype(cov_info["dtype"])
-            feat_dtype = np.dtype(feat_info["dtype"])
-            if cov_dtype != np.dtype(bool) or feat_dtype != np.dtype(np.float32):
-                return False
-            coverage_path = mask_dir / f"{region_name}.coverage.dat"
-            feather_path = mask_dir / f"{region_name}.feather.dat"
-            if not coverage_path.is_file() or not feather_path.is_file():
-                return False
-            # Reject truncated files up front: memmap would silently map
-            # them (accessing the missing tail faults on read), so verify
-            # the on-disk size matches rows * cols * itemsize exactly.
-            if (
-                coverage_path.stat().st_size
-                != int(np.prod(cov_shape)) * cov_dtype.itemsize
-                or feather_path.stat().st_size
-                != int(np.prod(feat_shape)) * feat_dtype.itemsize
+            arrays = {}
+            for kind, dtype in (
+                ("coverage", np.dtype(bool)),
+                ("feather", np.dtype(np.float32)),
+                ("margin", np.dtype(np.float32)),
             ):
-                return False
-            coverage_mm = np.memmap(
-                coverage_path, dtype=cov_dtype, mode="r", shape=cov_shape,
-            )
-            feather_mm = np.memmap(
-                feather_path, dtype=feat_dtype, mode="r", shape=feat_shape,
-            )
+                kind_info = info[kind]
+                shape = tuple(kind_info["shape"])
+                if np.dtype(kind_info["dtype"]) != dtype:
+                    return False
+                path = mask_dir / f"{region_name}.{kind}.dat"
+                if not path.is_file():
+                    return False
+                # Reject truncated files up front: memmap would silently map
+                # them (accessing the missing tail faults on read), so verify
+                # the on-disk size matches rows * cols * itemsize exactly.
+                if path.stat().st_size != int(np.prod(shape)) * dtype.itemsize:
+                    return False
+                arrays[kind] = np.memmap(path, dtype=dtype, mode="r", shape=shape)
             west = float(info["west"])
             south = float(info["south"])
             dx = float(info["dx"])
             dy = float(info["dy"])
+            range_km = info.get("range_km")
+            if range_km is not None:
+                ranges_out[region_name] = float(range_km)
         except (OSError, ValueError, KeyError, TypeError):
             return False
-        coverage_out[region_name] = (coverage_mm, west, south, dx, dy)
-        feather_out[region_name] = (feather_mm, west, south, dx, dy)
+        coverage_out[region_name] = (arrays["coverage"], west, south, dx, dy)
+        feather_out[region_name] = (arrays["feather"], west, south, dx, dy)
+        margin_out[region_name] = (arrays["margin"], west, south, dx, dy)
 
     _COVERAGE_MASKS.clear()
     _COVERAGE_MASKS.update(coverage_out)
     _FEATHER_MASKS.clear()
     _FEATHER_MASKS.update(feather_out)
+    _COVERAGE_MARGINS.clear()
+    _COVERAGE_MARGINS.update(margin_out)
+    _COVERAGE_RANGES_KM.clear()
+    _COVERAGE_RANGES_KM.update(ranges_out)
     logger.debug(
         "Loaded %d persisted coverage/feather mask pair(s) from %s",
         len(coverage_out), mask_dir,

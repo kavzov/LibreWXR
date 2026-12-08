@@ -89,6 +89,7 @@ from librewxr.tiles.renderer import (
     compute_tile_geometry,
     present_tile,
     render_coverage_tile,
+    tile_coverage_snow,
     TileGeometry,
     transparent_fast_path_label,
 )
@@ -2058,10 +2059,15 @@ async def radar_data_tile(
             )
 
             def _encode() -> CachedRender:
+                # The compositor's snow mask, so the flags match the
+                # values in a region's snow ring (None outside it).
+                snow = tile_coverage_snow(
+                    names, chain, z, x, y, RADAR_DATA_TILE_SIZE, 0, timestamp,
+                )
                 # Dry tiles too: they carry the coverage flags.
                 data = render_radar_data_tile(
                     geom,
-                    radar_provenance(names, z, x, y),
+                    radar_provenance(names, z, x, y, snow),
                     forecast=period == "nowcast",
                     has_nwp=has_nwp,
                 )

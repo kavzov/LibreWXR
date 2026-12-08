@@ -240,6 +240,11 @@ class Settings(BaseSettings):
     msc_canada_base_url: str = "https://geo.weather.gc.ca"
     mrms_base_url: str = "https://mrms.ncep.noaa.gov/2D"
     opera_base_url: str = "https://s3.waw3-1.cloudferro.com"
+    # OPERA radar range (km) where the model expects snow.  Far from a
+    # radar the lowest beam passes above shallow snow showers, so beyond
+    # this range snow pixels go to the satellite estimate or the model
+    # (OPERA's own echoes there stay).  0 keeps the full 200 km in snow.
+    opera_snow_range_km: float = 150.0
     # El Salvador MARN/SNET 120 km radar via anonymous Google Cloud Storage
     # bucket ``radar-images-sv``.  5-min cadence, PNG with HSV-style hue
     # gradient.  Region group: CENTRAL_AMERICA.

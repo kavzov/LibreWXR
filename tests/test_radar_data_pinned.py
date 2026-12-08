@@ -268,7 +268,7 @@ def test_ifs_update_keeps_past_token_and_data(pinned_api):
     ts, grid = pinned_api["ts"], pinned_api["grid"]
     token = _past_token(pinned_api)
     token_a = model_token(grid.model_version)
-    assert token == f"{ts}-k1r1{token_a}"
+    assert token == f"{ts}-k2r1{token_a}"
     assert re.match(RADAR_DATA_FRAME_PATTERN, token)
     before = _model_codes(pinned_api, token)
     assert (before[..., 0] > 0).all() and (before[..., 1] & FLAG_MODEL).all()
@@ -290,9 +290,9 @@ def test_unpinned_frame_follows_the_live_ifs(pinned_api):
     ts, grid = pinned_api["ts"], pinned_api["grid"]
     store = routes.frame_store
     store._by_ts[ts].model = None
-    assert _past_token(pinned_api) == f"{ts}-k1r1{model_token(grid.model_version)}"
+    assert _past_token(pinned_api) == f"{ts}-k2r1{model_token(grid.model_version)}"
     _publish(grid, RUN_B, {ts: 0})
-    assert _past_token(pinned_api) == f"{ts}-k1r1{model_token(grid.model_version)}"
+    assert _past_token(pinned_api) == f"{ts}-k2r1{model_token(grid.model_version)}"
 
 
 def test_unusable_pin_is_never_drawn_from_the_live_model(pinned_api):

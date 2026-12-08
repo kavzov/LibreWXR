@@ -121,7 +121,7 @@ def test_smooth_blur_uses_the_finest_covering_region(monkeypatch, fine_claim):
     selected_index = 128 if fine_claim == "probe" else 62
     calls = []
 
-    def coverage(name, probe_lats, probe_lons):
+    def coverage(name, probe_lats, probe_lons, snow=None):
         shape = np.broadcast_shapes(probe_lats.shape, probe_lons.shape)
         calls.append((name, shape))
         if name == coarse.name:
@@ -130,7 +130,7 @@ def test_smooth_blur_uses_the_finest_covering_region(monkeypatch, fine_claim):
             return np.zeros(shape, dtype=bool)
         return (probe_lats == lats[selected_index]) & (probe_lons == lons[selected_index])
 
-    def composite(_frames, _regions, _z, _x, _y, tile_size, _smooth, _use_blur, pad, _timings):
+    def composite(_frames, _regions, _z, _x, _y, tile_size, _smooth, _use_blur, pad, _timings, coverage_snow=None):
         width = tile_size + 2 * pad
         return np.full((width, width), 128, dtype=np.uint8)
 
@@ -626,7 +626,7 @@ class TestEmptyTileFastPath:
 
         monkeypatch.setattr(
             renderer_mod, "sample_coverage",
-            lambda name, lat, lon: np.zeros(lat.shape, dtype=bool),
+            lambda name, lat, lon, snow=None: np.zeros(lat.shape, dtype=bool),
         )
         z, x, y = self._EMPTY_TILE
         chain = self._gate_chain()
@@ -732,7 +732,7 @@ class TestEmptyTileFastPath:
 
         monkeypatch.setattr(
             renderer_mod, "sample_coverage",
-            lambda name, lat, lon: np.zeros(lat.shape, dtype=bool),
+            lambda name, lat, lon, snow=None: np.zeros(lat.shape, dtype=bool),
         )
         z, x, y = self._EMPTY_TILE
         chain = self._gate_chain()
@@ -949,14 +949,14 @@ class TestRegionsWithDataGating:
         )
         monkeypatch.setattr(
             renderer_mod, "sample_coverage",
-            lambda name, lat, lon: (
+            lambda name, lat, lon, snow=None: (
                 np.ones(lat.shape, dtype=bool)
                 if name == "CACOMP" else np.zeros(lat.shape, dtype=bool)
             ),
         )
         monkeypatch.setattr(
             renderer_mod, "sample_feather",
-            lambda name, lat, lon: (
+            lambda name, lat, lon, snow=None: (
                 np.ones(lat.shape, dtype=np.float32)
                 if name == "CACOMP" else np.zeros(lat.shape, dtype=np.float32)
             ),
@@ -1029,7 +1029,7 @@ class TestNowcastFloorPin:
 
     @staticmethod
     def _feather_all_ones() -> callable:
-        return lambda name, lat, lon: np.ones(lat.shape, dtype=np.float32)
+        return lambda name, lat, lon, snow=None: np.ones(lat.shape, dtype=np.float32)
 
     def _blend(self, radar, model, blend_weight, monkeypatch):
         """Call _blend_nowcast with feather=1 everywhere, floor=10.0."""

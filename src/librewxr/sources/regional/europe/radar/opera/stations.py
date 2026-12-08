@@ -20,6 +20,12 @@ circle the satellite estimate (RRQPE, 58°S–68°N) or the model fills
 the pixels where OPERA is dry; wet OPERA pixels stay. The circle was
 300 km until 2026-12; 200 km keeps the "radar" area to where the
 radar sees the ground well.
+
+Where the model expects snow the circle is shorter,
+``LIBREWXR_OPERA_SNOW_RANGE_KM`` (150 km by default): at 150-200 km the
+lowest beam passes 1.3-5.8 km above the ground and misses shallow snow
+showers that the satellite estimate partly sees (checked over Belarus,
+2026-12-08).
 """
 from __future__ import annotations
 

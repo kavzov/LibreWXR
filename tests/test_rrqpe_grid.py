@@ -1218,7 +1218,7 @@ class TestCompositorOrdering:
         )
         monkeypatch.setattr(
             renderer_mod, "sample_coverage",
-            lambda name, lat, lon: (
+            lambda name, lat, lon, snow=None: (
                 # FINE's bbox within the tile (lat 31.8..49 ⊂ 30..50, so
                 # only the longitude edge bites); RRQPE covers everything.
                 ((lon >= fine.west) & (lon <= fine.east))

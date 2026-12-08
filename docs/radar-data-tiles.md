@@ -29,7 +29,7 @@ difference.
       "value": {"encoding": "uint8-n0q", "dbz_scale": 0.5, "dbz_offset": -32.0,
                 "noise_floor_dbz": 10.0},
       "flags": {"snow": 1, "satellite": 2, "model": 4, "forecast": 8},
-      "content_revision": 1,
+      "content_revision": 2,
       "nodata": "alpha-zero",
       "rrqpe_dbz_offset": 0.0,
       "frames": [
@@ -156,6 +156,13 @@ would blend codes across the dry/wet edge and across flags.
   from a frame leaves its ground to the satellite or the model in that
   frame. A nowcast frame carries the regions of the observation it was
   extrapolated from.
+- **Coverage edge** (content revision 2): a station region's coverage is
+  a circle sampled from a bilinear distance field, so its edge is a smooth
+  curve rather than 0.05° steps. A region may have a shorter range where
+  the model expects snow (OPERA: `LIBREWXR_OPERA_SNOW_RANGE_KM`, 150 km).
+  There the coverage follows the frame's model snow mask, so the edge
+  between radar and satellite or model moves with the snow from frame to
+  frame. Compositing, the model fill and the flags use the same mask.
 
 When no model is loaded, pixels outside radar coverage are no data (A = 0);
 with a model they are data (dry or wet).
@@ -350,6 +357,7 @@ Viewport 814 × 610 CSS px; the site requests 512 px palette tiles at
 |---|---|---|
 | 0 | format v1 | Flags only on wet pixels |
 | 1 | 2026-12 | Satellite/model flags on dry pixels too (radar coverage mask); `k1` in every token |
+| 2 | 2026-12 | Smooth coverage edge; OPERA covers 150 km instead of 200 km where the model expects snow; `k2` in every token |
 
 Revision 1 rollout notes:
 
@@ -369,6 +377,23 @@ Revision 1 rollout notes:
 - Cost: dry tiles that touch uncovered ground are no longer the shared
   constant tile. They are rendered once per frame and cached like wet
   tiles (provenance is cached per tile and region set).
+
+Revision 2 rollout notes:
+
+- No client change: revision 2 keeps the meaning of every flag. A client
+  that draws the coverage mask from `G & 6` (revision >= 1) shows the
+  smooth edge and the snow ring as they come.
+- The `k2` part changes every token, as `k1` did: one extra metadata
+  reload per open map at deploy time, revision 1 tokens get 410.
+- The coverage mask cache (`masks/`, format 2) gains a `<region>.margin.dat`
+  float32 field per region. Format 1 caches are rebuilt on the first start
+  (seconds; then persisted).
+- Cost: tiles that touch a snow ring read the model snow mask once more
+  per frame (data tiles: for the flags; palette tiles reuse it for the
+  snow colours). Other tiles are unchanged, and their snow-free provenance
+  stays cached.
+- Motion vectors (`radar_motion`) and the nowcast feather keep the full
+  range: a region's own motion field is still estimated over its 200 km.
 
 ## Owner decisions (2026-12-04)
 
