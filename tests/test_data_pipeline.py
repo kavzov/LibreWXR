@@ -576,3 +576,77 @@ async def test_render_only_requires_cache_dir(monkeypatch):
     message = str(excinfo.value)
     assert "Is the data pipeline running?" in message
     assert str(fallback) in message
+
+
+async def test_snapshot_holds_nowcast_files_until_the_generation_links_them(
+    tmp_path, monkeypatch,
+):
+    """A nowcast swap during the hardlink phase waits (production race)."""
+    import time
+
+    from librewxr import data_pipeline
+    from librewxr.data.master_state import load_state, write_state_snapshot
+    from librewxr.data.nowcast import NowcastStore
+
+    cache = tmp_path / "cache"
+    store = NowcastStore(cache_dir=cache)
+    await store.replace_flows({"OPERA": np.full((4, 6, 2), 1.0, np.float32)})
+    linking = threading.Event()
+
+    def slow_write(*args):
+        linking.set()
+        time.sleep(0.2)
+        return write_state_snapshot(*args)
+
+    monkeypatch.setattr(data_pipeline, "write_state_snapshot", slow_write)
+    publish = asyncio.create_task(data_pipeline.publish_state_snapshot(
+        {"nowcast_store": store}, cache, 2, store,
+    ))
+    await asyncio.to_thread(linking.wait)
+    swap = asyncio.create_task(
+        store.replace_flows({"OPERA": np.full((4, 6, 2), 2.0, np.float32)})
+    )
+    await asyncio.sleep(0.05)
+    assert not swap.done()
+    assert await publish is not None
+    await swap
+
+    published = load_state(cache)["stores"]["nowcast_store"]
+    basename, dtype, shape = published["flows"]["OPERA"]
+    linked = np.memmap(
+        Path(published["memmap_dir"]) / basename, dtype=np.dtype(dtype),
+        mode="r", shape=tuple(shape),
+    )
+    assert float(linked[0, 0, 0]) == 1.0  # the content the state describes
+    assert float((await store.get_flows())["OPERA"][0, 0, 0]) == 2.0
+
+
+async def test_snapshot_that_lost_a_file_is_retried_once(tmp_path, monkeypatch):
+    from librewxr import data_pipeline
+    from librewxr.data.nowcast import NowcastStore
+
+    store = NowcastStore(cache_dir=tmp_path / "cache")
+    await store.replace_flows({"OPERA": np.zeros((4, 6, 2), np.float32)})
+    calls = []
+
+    def flaky_write(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise FileNotFoundError("flow_OPERA.dat")
+
+    monkeypatch.setattr(data_pipeline, "write_state_snapshot", flaky_write)
+    payload = await data_pipeline.publish_state_snapshot(
+        {"nowcast_store": store}, tmp_path / "cache", 2, store,
+    )
+    assert payload is not None and len(calls) == 2
+
+    def missing_write(*args):
+        calls.append(args)
+        raise FileNotFoundError("flow_OPERA.dat")
+
+    calls.clear()
+    monkeypatch.setattr(data_pipeline, "write_state_snapshot", missing_write)
+    assert await data_pipeline.publish_state_snapshot(
+        {"nowcast_store": store}, tmp_path / "cache", 2, store,
+    ) is None
+    assert len(calls) == 2

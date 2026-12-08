@@ -176,6 +176,65 @@ def test_ring_survives_a_state_round_trip_and_prune(store, monkeypatch):
     assert any(n.startswith("motion_1600_") for n in remaining)
 
 
+def test_restarted_pipeline_restores_the_ring_and_keeps_its_files(tmp_path, monkeypatch):
+    from librewxr.data.master_state import dump_state
+    from librewxr.data_pipeline import restore_motion_ring
+
+    monkeypatch.setattr(settings, "radar_motion_ring_size", 3)
+    cache = tmp_path / "cache"
+    before = NowcastStore(cache_dir=cache)
+    for ts in (1000, 1300):
+        _record(before, ts, fx=ts / 100)
+    dump_state({"nowcast_store": before}, cache)
+    # The previous process pruned one live file; its state generation keeps it.
+    lost = before.motion_entry(1000).flows["USCOMP"].filename
+    os.unlink(lost)
+
+    after = NowcastStore(cache_dir=cache)
+    try:
+        assert restore_motion_ring(after, cache) == 2
+        assert after.motion_timestamps() == [1000, 1300]
+        assert os.path.exists(lost)
+        assert str(after.motion_entry(1000).flows["USCOMP"].filename).startswith(
+            str(after._memmap_dir)
+        )
+        np.testing.assert_array_equal(
+            after.motion_entry(1300).flows["USCOMP"],
+            before.motion_entry(1300).flows["USCOMP"],
+        )
+        # The first cycle after the restart keeps the older pairs and files.
+        _record(after, 1600)
+        dump_state({"nowcast_store": after}, cache)
+        asyncio.run(after.prune_orphan_files())
+        assert after.motion_timestamps() == [1000, 1300, 1600]
+        for ts in (1000, 1300, 1600):
+            assert os.path.exists(after.motion_entry(ts).flows["USCOMP"].filename)
+    finally:
+        after.cleanup()
+
+
+def test_ring_restore_skips_missing_files_and_absent_state(tmp_path, monkeypatch):
+    from librewxr.data_pipeline import restore_motion_ring
+
+    cache = tmp_path / "cache"
+    store = NowcastStore(cache_dir=cache)
+    try:
+        assert restore_motion_ring(store, cache) == 0  # no state.json yet
+        assert store.restore_motion_ring(None) == 0
+        state = {
+            "memmap_dir": str(tmp_path / "gone"),
+            "motion_ring": [{
+                "timestamp": 1000, "version": 1, "interval": INTERVAL,
+                "flows": {"USCOMP": ["motion_1000_v1_USCOMP.dat", "<f2", [4, 9, 2]]},
+                "shapes": {"USCOMP": list(USCOMP_SHAPE)},
+            }],
+        }
+        assert store.restore_motion_ring(state) == 0
+        assert store.motion_timestamps() == []
+    finally:
+        store.cleanup()
+
+
 # --- tile vectors -----------------------------------------------------------
 
 

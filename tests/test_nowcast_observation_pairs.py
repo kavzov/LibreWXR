@@ -158,3 +158,38 @@ async def test_generate_records_the_pair_motion_for_radar_data_clients(monkeypat
         assert not await forecast.record_motion(1300, 0, 300, {}, {})
     finally:
         forecast.cleanup()
+
+
+@pytest.mark.parametrize('recorded, expected', [
+    # The ring stopped at 1300 (a restart, a late fetch): fill the gap.
+    ([1300], [1300, 1600, 1900, 2200]),
+    # An empty ring does not date the newest flow back over the window.
+    ([], [2200]),
+])
+async def test_generate_records_motion_for_every_slot_it_caught_up(
+    monkeypatch, recorded, expected,
+):
+    for key, value in {'fetch_interval': 300, 'nowcast_enabled': True,
+                       'nowcast_frames': 2, 'nowcast_blend_mode': 'radar',
+                       'radar_animation_substeps': 2, 'arrow_flow_enabled': False,
+                       'nowcast_coarsen_enabled': False,
+                       'radar_motion_ring_size': 12}.items():
+        monkeypatch.setattr(settings, key, value)
+    frames = [frame(ts, ts, 100 + (ts - 1000) // 75)
+              for ts in (1000, 1300, 1600, 1900, 2200)]
+    forecast = NowcastStore()
+    try:
+        flow = np.zeros((120, 240, 2), dtype=np.float32)
+        for ts in recorded:
+            await forecast.record_motion(ts, 0, 300, {'TEST': flow}, {'TEST': (120, 240)})
+        gen = NowcastGenerator(Store(frames), forecast, nowcast_contributions=[])
+        await gen.generate()
+        assert forecast.motion_timestamps() == expected
+        newest = np.asarray(forecast.motion_entry(2200).flows['TEST'], dtype=np.float32)
+        for ts in expected[len(recorded):]:
+            np.testing.assert_array_equal(
+                np.asarray(forecast.motion_entry(ts).flows['TEST'], dtype=np.float32),
+                newest,
+            )
+    finally:
+        forecast.cleanup()

@@ -24,6 +24,7 @@ warning) so the pipeline and its render workers still agree on where
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import random
@@ -50,7 +51,7 @@ from librewxr.data.lightning_fetcher import (
     GOESGLMLightningFetcher,
 )
 from librewxr.data.lightning_store import LightningStore
-from librewxr.data.master_state import snapshot_state, write_state_snapshot
+from librewxr.data.master_state import load_state, snapshot_state, write_state_snapshot
 from librewxr.data.nowcast import NowcastGenerator, NowcastStore
 from librewxr.data.storm_cells import StormCellGenerator, StormCellStore
 from librewxr.data.nwp_source import NWPChain
@@ -158,6 +159,66 @@ async def _restore_cached_frames(
     )
 
 
+async def publish_state_snapshot(
+    stores: dict,
+    cache_dir: Path,
+    retention_generations: int,
+    nowcast_store: NowcastStore | None = None,
+) -> dict | None:
+    """Snapshot the stores and publish a state generation.
+
+    The nowcast store's files stay in place from the snapshot until the
+    generation has linked them (``NowcastStore.files_held``).  A file that
+    still vanished (another store's cleanup) costs one retry with a fresh
+    snapshot instead of the whole cycle's state.  Returns the published
+    payload, or None when publication failed.
+    """
+    hold = (
+        nowcast_store.files_held if nowcast_store is not None
+        else contextlib.nullcontext
+    )
+    for attempt in (1, 2):
+        try:
+            async with hold():
+                # snapshot_state is pure in-memory dict building (fast);
+                # the hardlinks, JSON encode and atomic rename run in a
+                # worker thread so they never block the event loop.
+                payload = snapshot_state(stores)
+                await asyncio.to_thread(
+                    write_state_snapshot, payload, cache_dir, retention_generations,
+                )
+            return payload
+        except FileNotFoundError as exc:
+            if attempt == 1:
+                logger.warning("State snapshot lost a file (%s); retrying", exc)
+                continue
+            logger.exception("Failed to dump master state snapshot")
+        except Exception:
+            logger.exception("Failed to dump master state snapshot")
+            break
+    return None
+
+
+def restore_motion_ring(nowcast_store: NowcastStore, cache_dir: Path) -> int:
+    """Reload the previous process's radar motion ring from ``state.json``.
+
+    Without it the first snapshot of a restarted pipeline drops every
+    older motion pair, and motion tiles of the past frames answer 404
+    until the ring fills again.  A missing or unreadable state restores
+    nothing.
+    """
+    try:
+        payload = load_state(cache_dir)
+    except Exception:
+        logger.exception("Could not read state.json to restore the motion ring")
+        return 0
+    state = ((payload or {}).get("stores") or {}).get("nowcast_store")
+    restored = nowcast_store.restore_motion_ring(state)
+    if restored:
+        logger.info("Restored %d radar motion pair(s) from the last state", restored)
+    return restored
+
+
 async def run_pipeline() -> None:
     """Construct the pipeline, run until signalled, then shut down cleanly."""
     # resolve_cache_dir falls back to a stable per-host tempdir (with a
@@ -263,6 +324,7 @@ async def run_pipeline() -> None:
     # with nowcast disabled (see LIBREWXR_ARROW_FLOW_ENABLED).
     if settings.nowcast_enabled or settings.arrow_flow_enabled:
         nowcast_store = NowcastStore(cache_dir=regen_cache_dir)
+        restore_motion_ring(nowcast_store, cache_dir)
         # External nowcast contributions are only relevant to the
         # extrapolation path; skip the fetch when nowcast is off.
         nowcast_contribs = (
@@ -363,22 +425,10 @@ async def run_pipeline() -> None:
             await precip_mask_store.build(stores, nwp_chain, settings)
         except Exception:
             logger.exception("Failed to build precip mask")
-        # snapshot_state is pure in-memory dict building (fast) — take the
-        # consistent snapshot on the loop, then hand the JSON encode +
-        # atomic rename to a worker thread so the serialisation never
-        # blocks the event loop.
-        payload = snapshot_state(stores)
-        snapshot_written = False
-        try:
-            await asyncio.to_thread(
-                write_state_snapshot,
-                payload,
-                cache_dir,
-                settings.state_retention_generations,
-            )
-            snapshot_written = True
-        except Exception:
-            logger.exception("Failed to dump master state snapshot")
+        payload = await publish_state_snapshot(
+            stores, cache_dir, settings.state_retention_generations, nowcast_store,
+        )
+        snapshot_written = payload is not None
         # A restarted pipeline starts with an empty in-memory timeline, so
         # update_animation cannot see files left by the previous process.
         # Prune them only after publishing a populated replacement snapshot;
@@ -400,7 +450,7 @@ async def run_pipeline() -> None:
         # render workers don't cold-fault on a slow backing disk (the host
         # page cache is shared between the pipeline and renderer
         # containers).  Best-effort — a failure must never break the cycle.
-        if settings.pagecache_prime_enabled:
+        if settings.pagecache_prime_enabled and payload is not None:
             try:
                 primed = await asyncio.to_thread(
                     prime_fresh_memmaps, payload, cache_dir
@@ -418,7 +468,7 @@ async def run_pipeline() -> None:
         # renderer restarts, so periodically re-advise the current store after
         # pruning.  This keeps first-touch page faults out of the render queue
         # without rendering or preselecting any city tiles.
-        if settings.pagecache_prime_enabled:
+        if settings.pagecache_prime_enabled and payload is not None:
             try:
                 coord_prime = await asyncio.to_thread(
                     prime_coord_store,

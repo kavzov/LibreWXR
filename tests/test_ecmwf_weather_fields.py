@@ -183,6 +183,79 @@ def test_precipitation_is_interpolated_at_the_radar_cadence(tmp_path: Path, monk
     assert grid._fetch_sync()
     assert intervals == [300]
 
+def test_a_new_interpolation_step_or_method_never_reuses_old_frames(
+    tmp_path: Path, monkeypatch,
+):
+    from librewxr.sources.world.ifs import interpolation as ifs_interpolation
+    from librewxr.sources.world.ifs.models import WeatherFrame
+
+    base = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    latest, objects = _run_fixture(base)
+    monkeypatch.setattr(ifs_module, "GRID_HEIGHT", 2)
+    monkeypatch.setattr(ifs_module, "GRID_WIDTH", 4)
+    monkeypatch.setattr(ifs_module, "GRID_SHAPE", (2, 4))
+    monkeypatch.setattr(ifs_module, "OmFileReader", _FakeOmFileReader)
+    _FakeOmFileReader.objects = objects
+    monkeypatch.setattr(
+        ifs_module, "interpolate",
+        lambda raw, **_kwargs: np.asarray(raw, dtype=np.float32).reshape(2, 4),
+    )
+    monkeypatch.setattr(ifs_module.settings, "ecmwf_interpolation", True)
+    monkeypatch.setattr(ifs_module.settings, "weather_fields_forecast_hours", 48)
+    monkeypatch.setattr(ifs_module.settings, "weather_fields_max_timesteps", 0)
+    runs: list[tuple[int, str]] = []
+
+    def interpolate(timesteps, interval_seconds=600):
+        # Synthetic precipitation marks the step and method that made it.
+        method = ifs_interpolation.INTERPOLATION_METHOD
+        runs.append((interval_seconds, method))
+        mark = interval_seconds // 100 + (50 if method != "rate" else 0)
+        result = dict(timesteps)
+        wet = sorted(
+            ts for ts, frame in timesteps.items()
+            if frame.has_field(WeatherField.PRECIPITATION)
+        )
+        for start, end in zip(wet, wet[1:]):
+            first = timesteps[start]
+            precip = first.field(WeatherField.PRECIPITATION)
+            for ts in range(start + interval_seconds, end, interval_seconds):
+                result[ts] = WeatherFrame(
+                    ts, {WeatherField.PRECIPITATION: np.full_like(precip, mark)},
+                    first.snow_mask,
+                )
+        return result
+
+    monkeypatch.setattr(ifs_interpolation, "interpolate_timesteps", interpolate)
+    shared = int((base + timedelta(hours=1, minutes=30)).timestamp())
+
+    def fetch(fetch_interval: int) -> ECMWFGrid:
+        # A pipeline restart: the grid restores its last published run.
+        monkeypatch.setattr(ifs_module.settings, "fetch_interval", fetch_interval)
+        grid = ECMWFGrid(cache_dir=tmp_path)
+        grid._fs = _FakeFilesystem(latest, objects)
+        assert grid._fetch_sync()
+        return grid
+
+    def synthetic(grid: ECMWFGrid, ts: int) -> tuple[str, int]:
+        precip = grid._timesteps[ts].field(WeatherField.PRECIPITATION)
+        return Path(precip.filename).name, int(precip[0, 0])
+
+    name, mark = synthetic(fetch(600), shared)
+    assert "_i600-rate_" in name and mark == 6
+    name, mark = synthetic(fetch(300), shared)
+    assert "_i300-rate_" in name and mark == 3
+    assert runs == [(600, "rate"), (300, "rate")]
+    fetch(300)  # same settings: the published frames stand
+    assert len(runs) == 2
+    monkeypatch.setattr(ifs_interpolation, "INTERPOLATION_METHOD", "other")
+    name, mark = synthetic(fetch(300), shared)
+    assert "_i300-other_" in name and mark == 53
+    assert runs[-1] == (300, "other")
+    # Native frames keep their plain names.
+    native = int((base + timedelta(hours=1)).timestamp())
+    assert "-" not in synthetic(fetch(300), native)[0].split("_t", 1)[1]
+
+
 def test_loads_all_required_fields_in_compact_separate_memmaps(loaded_grid):
     grid, fs, base, regrid_calls = loaded_grid
     native_times = grid._field_timestamps(WeatherField.TEMPERATURE_2M)

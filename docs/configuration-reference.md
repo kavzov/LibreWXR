@@ -944,7 +944,7 @@ The frame spacing follows `LIBREWXR_FETCH_INTERVAL`: 300 s frames get a 300 s IF
 | **Default** | `true` |
 | **Type** | boolean |
 
-Synthetic frames cost one precipitation and one snow-fraction grid each (2 × 6.5 MB, stored as memmaps). With the default four hourly IFS timesteps that is 15 frames (~235 MB) at a 600 s step and 33 frames (~460 MB) at 300 s. Interpolating them takes a few seconds per IFS preparation (on an Apple-silicon Mac 1.2 s at 600 s, 3.7 s at 300 s; the transient peak is ~0.7-0.85 GB).
+Synthetic frames carry the step and the interpolation method in their file names (`..._t<time>_i300-rate_precipitation.dat`), so a new step or method interpolates the run again instead of reusing frames made the old way. Synthetic frames cost one precipitation and one snow-fraction grid each (2 × 6.5 MB, stored as memmaps). With the default four hourly IFS timesteps that is 15 frames (~235 MB) at a 600 s step and 33 frames (~460 MB) at 300 s. Interpolating them takes a few seconds per IFS preparation (on an Apple-silicon Mac 1.2 s at 600 s, 3.7 s at 300 s; the transient peak is ~0.7-0.85 GB).
 
 ### Global: NOAA RRQPE
 
@@ -1549,7 +1549,7 @@ Arrows draw on a 32-pixel (256-tile) or 48-pixel (512-tile) grid and downsample 
 
 ### `LIBREWXR_RADAR_MOTION_RING_SIZE`
 
-How many nowcast cycles of per-region optical flow the pipeline keeps for radar data motion tiles (`/v2/radar/data/v1/motion/...`, see [radar-data-tiles.md](radar-data-tiles.md#motion)). One entry per cycle, keyed by the newest frame; 12 covers the 12 past frames of the default window. `0` disables motion tiles (`radar.data.motion` becomes `null`).
+How many nowcast cycles of per-region optical flow the pipeline keeps for radar data motion tiles (`/v2/radar/data/v1/motion/...`, see [radar-data-tiles.md](radar-data-tiles.md#motion)). One entry per cycle, keyed by the newest frame; a cycle that catches up several frames records the newest flow for each of them, and a restarted pipeline reloads the ring from the last `state.json`. 12 covers the 12 past frames of the default window. `0` disables motion tiles (`radar.data.motion` becomes `null`).
 
 | | |
 |---|---|

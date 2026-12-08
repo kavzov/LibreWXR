@@ -230,10 +230,13 @@ class ECMWFGrid:
         reference_time: str,
         timestamp: int,
         name: str,
+        synthetic: str | None = None,
     ) -> str:
+        """File name of one array; ``synthetic`` tags interpolated frames."""
+        tag = f"_{synthetic}" if synthetic else ""
         return (
             f"v{MEMMAP_FORMAT_VERSION}_r{self._run_key(reference_time)}"
-            f"_t{timestamp}_{name}.dat"
+            f"_t{timestamp}{tag}_{name}.dat"
         )
 
     def _array_path(
@@ -241,10 +244,50 @@ class ECMWFGrid:
         reference_time: str,
         timestamp: int,
         name: str,
+        synthetic: str | None = None,
     ) -> Path:
         return self._run_dir(reference_time) / self._array_basename(
-            reference_time, timestamp, name
+            reference_time, timestamp, name, synthetic
         )
+
+    @staticmethod
+    def _synthetic_tag() -> str | None:
+        """Step and method of the synthetic precipitation frames, if any.
+
+        Part of their file names: ``_to_memmap_path`` reuses an existing
+        file, so without it a new step or method kept the frames of the old
+        one wherever their times coincide.
+        """
+        if not settings.ecmwf_interpolation:
+            return None
+        from librewxr.sources.world.ifs.interpolation import INTERPOLATION_METHOD
+
+        interval = settings.get_ecmwf_interpolation_interval()
+        return f"i{interval}-{INTERPOLATION_METHOD}"
+
+    def _synthetic_frames_current(self, native: set[int]) -> bool:
+        """Whether the published synthetic frames match the current settings."""
+        tag = self._synthetic_tag()
+        synthetic = [
+            frame for ts, frame in self._timesteps.items() if ts not in native
+        ]
+        if tag is None:
+            return not synthetic
+        if not synthetic:
+            precip = sorted(
+                ts for ts, frame in self._timesteps.items()
+                if frame.has_field(WeatherField.PRECIPITATION)
+            )
+            step = settings.get_ecmwf_interpolation_interval()
+            return all(b - a <= step for a, b in zip(precip, precip[1:]))
+        marker = f"_{tag}_"
+        for frame in synthetic:
+            filename = getattr(
+                frame.fields.get(WeatherField.PRECIPITATION), "filename", None
+            )
+            if filename is None or marker not in Path(str(filename)).name:
+                return False
+        return True
 
     def _run_dir(self, reference_time: str) -> Path:
         path = self._runs_dir / self._run_key(reference_time)
@@ -299,11 +342,14 @@ class ECMWFGrid:
         self,
         reference_time: str,
         frame: WeatherFrame,
+        synthetic: str | None = None,
     ) -> WeatherFrame:
         fields: dict[WeatherField, np.ndarray] = {}
         for field, values in frame.fields.items():
             fields[field] = self._to_memmap_path(
-                self._array_path(reference_time, frame.timestamp, field.value),
+                self._array_path(
+                    reference_time, frame.timestamp, field.value, synthetic
+                ),
                 values,
             )
         snow = None
@@ -313,6 +359,7 @@ class ECMWFGrid:
                     reference_time,
                     frame.timestamp,
                     _snow_array_name(frame.snow_mask),
+                    synthetic,
                 ),
                 frame.snow_mask,
             )
@@ -949,6 +996,11 @@ class ECMWFGrid:
                 ):
                     desired_complete = False
                     break
+            if desired_complete and not self._synthetic_frames_current(
+                {self._vt_to_unix(vt) for vt in selected_vts}
+            ):
+                # A new interpolation step or method: interpolate again.
+                desired_complete = False
         if desired_complete:
             self._last_update_error = None
             logger.debug("ECMWF IFS: run %s and requested windows unchanged", ref_time)
@@ -1082,12 +1134,16 @@ class ECMWFGrid:
                     interpolate_timesteps,
                 )
 
+                native = set(prepared)
+                tag = self._synthetic_tag()
                 prepared = interpolate_timesteps(
                     prepared,
                     interval_seconds=settings.get_ecmwf_interpolation_interval(),
                 )
                 prepared = {
-                    ts: self._persist_frame(ref_time, frame)
+                    ts: self._persist_frame(
+                        ref_time, frame, None if ts in native else tag
+                    )
                     for ts, frame in prepared.items()
                 }
             except Exception as exc:
