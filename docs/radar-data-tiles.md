@@ -167,10 +167,12 @@ everywhere) comes from an IFS copy taken when the frame was first built,
 not from the IFS run loaded now:
 
 - Just before each state snapshot, the pipeline copies, for every frame
-  that has none yet, the IFS precipitation field and snow mask of the
+  that has none yet, the IFS precipitation field and snow fraction of the
   timestep nearest the frame (the one the renderer would sample) into
-  `{ts}_ifspin_{model}_{source_time}_precip.dat` (uint8) and `..._snow.dat`
-  (bool) next to the frame's region files: 2 × 6.5 MB per frame, about
+  `{ts}_ifspin_{model}_{source_time}_precip.dat` (uint8) and
+  `..._snowratio.dat` (uint8, 0 = rain, 255 = snow; pins written before
+  the snow fraction was stored have a boolean `..._snow.dat` instead and
+  keep the nearest-cell rain/snow lookup) next to the frame's region files: 2 × 6.5 MB per frame, about
   195 MB for 12 + 3 grace frames. The files are written once and removed
   with the frame by the existing sweeps (they share the `{ts}_` prefix).
 - The frame's state entry names the copy (`model`: token, source time and

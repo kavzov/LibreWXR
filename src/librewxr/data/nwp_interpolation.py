@@ -76,6 +76,7 @@ def interpolate_run(
     target_interval_seconds: int = 600,
     downscale: int = _DEFAULT_DOWNSCALE,
     log_label: str = "NWP interpolation",
+    snow_fraction: bool = False,
 ) -> tuple[
     dict[int, np.ndarray],
     dict[int, np.ndarray] | None,
@@ -103,6 +104,10 @@ def interpolate_run(
             Higher = faster but coarser flow.  4 has worked well from
             9 km down to 2 km.
         log_label: Human-readable label for the summary log line.
+        snow_fraction: The snow arrays are uint8 snow fractions
+            (0 = rain, 255 = snow; IFS) rather than 0/1 masks.  Synthetic
+            frames then carry the warped, blended fraction instead of a
+            mask thresholded at 0.5.
 
     Returns:
         Tuple of:
@@ -165,7 +170,7 @@ def interpolate_run(
             )
             if do_snow:
                 result_snow[interp_ts] = _interpolate_snow(
-                    snow0, snow1, flow, t, xs, ys,
+                    snow0, snow1, flow, t, xs, ys, fraction=snow_fraction,
                 )
             total_interpolated += 1
 
@@ -363,22 +368,28 @@ def _interpolate_snow(
     t: float,
     xs: np.ndarray,
     ys: np.ndarray,
+    fraction: bool = False,
 ) -> np.ndarray:
     """Warp and blend snow classification masks at time fraction t.
 
     Warps masks (0/1 uint8 or bool) as floats with the same flow
     field, then thresholds back at 0.5.  Returns uint8 0/1 to match
     the regional sources' on-disk storage convention.
+
+    With ``fraction`` the inputs are uint8 snow fractions (0-255): the
+    blend is rounded back to uint8 without a threshold, and the warp
+    replicates the border instead of pulling in rain.
     """
     s0_f = snow0.astype(np.float32)
     s1_f = snow1.astype(np.float32)
+    border = cv2.BORDER_REPLICATE if fraction else cv2.BORDER_CONSTANT
 
     map0_x = xs - t * flow[..., 0]
     map0_y = ys - t * flow[..., 1]
     warped0 = cv2.remap(
         s0_f, map0_x, map0_y,
         interpolation=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        borderMode=border, borderValue=0,
     )
     del map0_x, map0_y
 
@@ -387,11 +398,13 @@ def _interpolate_snow(
     warped1 = cv2.remap(
         s1_f, map1_x, map1_y,
         interpolation=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        borderMode=border, borderValue=0,
     )
     del map1_x, map1_y
 
     blended = (1 - t) * warped0 + t * warped1
+    if fraction:
+        return np.clip(np.rint(blended), 0, 255).astype(np.uint8)
     # Preserve bool dtype if both inputs were bool, otherwise uint8.
     if snow0.dtype == np.bool_ and snow1.dtype == np.bool_:
         return blended > 0.5

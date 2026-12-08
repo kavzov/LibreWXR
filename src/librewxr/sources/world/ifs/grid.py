@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+import cv2
 import fsspec
 import numpy as np
 from earthkit.regrid import interpolate
@@ -88,6 +89,57 @@ IFS_FIELD_VARIABLES: dict[WeatherField, str] = {
 }
 REQUIRED_WEATHER_FIELDS = frozenset(IFS_FIELD_VARIABLES)
 REQUIRED_SOURCE_VARIABLES = frozenset(IFS_FIELD_VARIABLES.values())
+
+
+SNOW_FRACTION_SCALE = 255
+SNOW_FRACTION_NAME = "snow_ratio"
+LEGACY_SNOW_MASK_NAME = "snow_mask"
+# Gaussian sigma, in 0.1° cells, that softens the nearest-wet fill of dry cells.
+DRY_FILL_SIGMA_CELLS = 2.0
+
+
+def encode_snow_fraction(ratio: np.ndarray, defined: np.ndarray) -> np.ndarray:
+    """Snowfall share of precipitation as uint8, defined on every cell.
+
+    ``ratio`` is snowfall / precipitation in [0, 1], meaningful only where
+    ``defined`` (the cell has precipitation).  Dry cells take the fraction
+    of the nearest wet cell (softened by a small Gaussian blur), so that
+    bilinear sampling next to a dry cell, and radar echoes over cells the
+    model keeps dry, follow the nearby precipitation instead of turning to
+    rain.  0 = rain, 255 = snow.  With no wet cell at all every cell is
+    rain, as before.
+    """
+
+    ratio = np.asarray(ratio, dtype=np.float32)
+    defined = np.asarray(defined, dtype=bool)
+    if defined.shape != ratio.shape:
+        raise ValueError("ratio and defined must have the same shape")
+    encoded = np.rint(np.clip(ratio, 0.0, 1.0) * SNOW_FRACTION_SCALE).astype(np.uint8)
+    if not defined.any():
+        return np.zeros(ratio.shape, dtype=np.uint8)
+    if defined.all():
+        return encoded
+    # Exact nearest-seed labels: with DIST_LABEL_PIXEL every zero pixel of
+    # ``src`` (a wet cell) gets its own label, numbered in raster order.
+    src = np.ascontiguousarray(~defined, dtype=np.uint8)
+    _, labels = cv2.distanceTransformWithLabels(
+        src, cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL,
+    )
+    seed_values = encoded.ravel()[np.flatnonzero(defined.ravel())]
+    nearest = seed_values[labels.ravel() - 1].reshape(ratio.shape)
+    # The nearest-cell regions meet along straight lines drawn in 0.1°
+    # steps; soften them so a radar echo over a dry area does not change
+    # phase along a staircase.  Wet cells keep their own fraction.
+    softened = cv2.GaussianBlur(
+        nearest.astype(np.float32), (0, 0), sigmaX=DRY_FILL_SIGMA_CELLS,
+    )
+    return np.where(defined, encoded, np.rint(softened).astype(np.uint8))
+
+
+def _snow_array_name(values: np.ndarray) -> str:
+    return (
+        SNOW_FRACTION_NAME if values.dtype == np.uint8 else LEGACY_SNOW_MASK_NAME
+    )
 
 
 class _WeatherFrameDict(dict[int, WeatherFrame]):
@@ -257,7 +309,11 @@ class ECMWFGrid:
         snow = None
         if frame.snow_mask is not None:
             snow = self._to_memmap_path(
-                self._array_path(reference_time, frame.timestamp, "snow_mask"),
+                self._array_path(
+                    reference_time,
+                    frame.timestamp,
+                    _snow_array_name(frame.snow_mask),
+                ),
                 frame.snow_mask,
             )
         return WeatherFrame(frame.timestamp, fields, snow)
@@ -279,9 +335,11 @@ class ECMWFGrid:
             fields[field] = values
         snow = None
         if require_snow:
+            # Only snow fractions are reused; a legacy boolean mask on disk is
+            # fetched again so every new run carries the fraction.
             snow = self._open_memmap(
-                self._array_path(reference_time, timestamp, "snow_mask"),
-                np.dtype(bool),
+                self._array_path(reference_time, timestamp, SNOW_FRACTION_NAME),
+                np.dtype(np.uint8),
             )
             if snow is None:
                 return None
@@ -412,10 +470,17 @@ class ECMWFGrid:
                     field.value: self._descriptor(values)
                     for field, values in frame.fields.items()
                 },
-                "snow_mask": (
-                    self._descriptor(frame.snow_mask)
-                    if frame.snow_mask is not None
-                    else None
+                # Fractions go under their own key: code that predates them
+                # sees no mask (rain, then a refetch) instead of reading
+                # uint8 fractions as booleans after a rollback.
+                **(
+                    {}
+                    if frame.snow_mask is None
+                    else {
+                        _snow_array_name(frame.snow_mask): self._descriptor(
+                            frame.snow_mask
+                        )
+                    }
                 ),
             }
         return {
@@ -1189,6 +1254,13 @@ class ECMWFGrid:
         snow_grid: np.ndarray,
         vt: str,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(encoded dBZ, snow fraction)`` for one valid time.
+
+        The second array is the snowfall share of precipitation as uint8
+        (0 = rain, 255 = snow; see :func:`encode_snow_fraction`), not a
+        thresholded mask: ``get_snow_mask`` interpolates it to each pixel
+        before applying ``ecmwf_snow_ratio_threshold``.
+        """
         rate = np.maximum(precip_grid, 0.0)
         with np.errstate(divide="ignore", invalid="ignore"):
             snow_ratio = np.where(
@@ -1218,7 +1290,7 @@ class ECMWFGrid:
             int(valid_pixels.sum()),
             100.0 * (is_snow & valid_pixels).sum() / max(1, valid_pixels.sum()),
         )
-        return result, is_snow
+        return result, encode_snow_fraction(snow_ratio, rate > 1e-6)
 
     @staticmethod
     def _validate_frame(frame: WeatherFrame) -> None:
@@ -1231,7 +1303,10 @@ class ECMWFGrid:
             if spec.nodata is not None and np.all(values == spec.nodata):
                 raise ValueError(f"{field.value} contains only nodata")
         if frame.snow_mask is not None:
-            if frame.snow_mask.shape != GRID_SHAPE or frame.snow_mask.dtype != bool:
+            if (
+                frame.snow_mask.shape != GRID_SHAPE
+                or frame.snow_mask.dtype not in (np.dtype(bool), np.dtype(np.uint8))
+            ):
                 raise ValueError("snow_mask has invalid shape or dtype")
 
     @property
@@ -1615,6 +1690,15 @@ class ECMWFGrid:
         lon: np.ndarray,
         timestamp: int | None = None,
     ) -> np.ndarray:
+        """Rain/snow decision per pixel for the nearest precipitation time.
+
+        A snow fraction (uint8, current frames) is interpolated bilinearly to
+        the pixel and then compared with ``ecmwf_snow_ratio_threshold``, so
+        the rain/snow edge follows the model field instead of the 0.1° cells.
+        A legacy boolean mask (frames and radar pins written before snow
+        fractions were stored) keeps its nearest-cell lookup, so pixels of
+        an already published model version do not change.
+        """
         frames = self._timesteps
         ts = self._nearest_from(self._precip_timestamps(frames), timestamp)
         if ts is None:
@@ -1622,6 +1706,15 @@ class ECMWFGrid:
         snow_mask = frames[ts].snow_mask
         if snow_mask is None:
             return np.zeros(lat.shape, dtype=bool)
+        if snow_mask.dtype == np.uint8:
+            r0, c0, r1, c1, dr, dc = self._spatial_indices(lat, lon)
+            fraction = (
+                (snow_mask[r0, c0] * (1 - dc) + snow_mask[r0, c1] * dc) * (1 - dr)
+                + (snow_mask[r1, c0] * (1 - dc) + snow_mask[r1, c1] * dc) * dr
+            )
+            return fraction > np.float32(
+                settings.ecmwf_snow_ratio_threshold * SNOW_FRACTION_SCALE
+            )
         row = np.clip(
             ((NORTH - lat) / PIXEL_SIZE).astype(np.int32), 0, GRID_HEIGHT - 1
         )
@@ -1666,10 +1759,7 @@ class ECMWFGrid:
                 return None
             frame = frames[source_time]
             precip = np.array(frame.field(WeatherField.PRECIPITATION), dtype=np.uint8)
-            snow = (
-                None if frame.snow_mask is None
-                else np.array(frame.snow_mask, dtype=bool)
-            )
+            snow = None if frame.snow_mask is None else np.array(frame.snow_mask)
             if frames is self._timesteps and version == self.model_version:
                 return version, int(source_time), precip, snow
             time.sleep(0.001)
@@ -1813,7 +1903,9 @@ class ECMWFGrid:
                     )
                     for field_name, descriptor in payload["fields"].items()
                 }
-                snow_desc = payload.get("snow_mask")
+                snow_desc = payload.get(SNOW_FRACTION_NAME) or payload.get(
+                    LEGACY_SNOW_MASK_NAME
+                )
                 snow = (
                     self._reopen_descriptor(memmap_dir, snow_desc)
                     if snow_desc is not None

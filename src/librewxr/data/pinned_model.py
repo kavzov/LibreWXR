@@ -10,7 +10,9 @@ their token (``{ts}-r{version}{token}``) never change after an IFS update.
 See docs/radar-data-tiles.md, "Owner decisions".
 
 Files: ``{ts}_ifspin_{token}_{source_time}_precip.dat`` (uint8, encoded
-dBZ) and ``..._snow.dat`` (bool), in the FrameStore's radar directory.  The
+dBZ) and ``..._snowratio.dat`` (uint8 snow fraction, 0 = rain, 255 = snow),
+in the FrameStore's radar directory; pins written before snow fractions
+were stored have a boolean ``..._snow.dat`` instead.  The
 ``{ts}_`` prefix makes every existing sweep (FrameStore eviction,
 ``RadarFrameCache.cleanup``) remove them together with the frame.
 """
@@ -27,8 +29,17 @@ import numpy as np
 PIN_TOKEN_RE = re.compile(r"^m\d{12}g\d{1,6}c\d{1,9}$")
 _FILE_RE = re.compile(
     r"^(?P<ts>\d+)_ifspin_(?P<token>m\d{12}g\d{1,6}c\d{1,9})_"
-    r"(?P<source>\d+)_(?P<kind>precip|snow)\.dat$"
+    r"(?P<source>\d+)_(?P<kind>precip|snowratio|snow)\.dat$"
 )
+
+# Snow file kind -> dtype.  ``snow`` is the legacy boolean mask.
+SNOW_FILE_DTYPES = {"snowratio": np.dtype(np.uint8), "snow": np.dtype(np.bool_)}
+
+
+def snow_file_kind(snow: np.ndarray) -> str:
+    """File kind a pinned snow array is written under, by its dtype."""
+
+    return "snowratio" if snow.dtype == np.uint8 else "snow"
 
 
 @dataclass(frozen=True)
@@ -38,7 +49,7 @@ class PinnedModel:
     token: str  # model_token() of the IFS version the copy came from
     source_time: int  # IFS valid time that was copied
     precip: np.ndarray  # uint8 encoded dBZ, IFS grid shape
-    snow: np.ndarray | None  # bool snow mask, same shape, or None
+    snow: np.ndarray | None  # uint8 snow fraction (legacy: bool mask), or None
 
     @property
     def nbytes(self) -> int:
@@ -51,6 +62,10 @@ def pin_file_stem(timestamp: int, token: str, source_time: int) -> str:
 
 def find_pinned_files(directory: Path, timestamp: int) -> tuple[str, int, Path, Path | None] | None:
     """``(token, source_time, precip_path, snow_path)`` already on disk, if any.
+
+    ``snow_path`` is the ``_snowratio.dat`` fraction when present, else a
+    legacy ``_snow.dat`` mask; :data:`SNOW_FILE_DTYPES` by
+    :func:`pinned_snow_kind` gives its dtype.
 
     A restarted pipeline restores its frames from disk; their pins must be
     reused, not re-taken from whatever IFS run is loaded now.  With several
@@ -67,8 +82,18 @@ def find_pinned_files(directory: Path, timestamp: int) -> tuple[str, int, Path, 
     for key in sorted(candidates):
         files = candidates[key]
         if "precip" in files:
-            return key[0], key[1], files["precip"], files.get("snow")
+            snow = files.get("snowratio") or files.get("snow")
+            return key[0], key[1], files["precip"], snow
     return None
+
+
+def pinned_snow_kind(path: Path) -> str:
+    """``snowratio`` or ``snow`` for a pinned snow file name."""
+
+    match = _FILE_RE.match(Path(path).name)
+    if match is None or match["kind"] == "precip":
+        raise ValueError(f"not a pinned snow file: {path}")
+    return match["kind"]
 
 
 def ifs_model_pinner(grid):

@@ -905,6 +905,8 @@ S3 key prefix for ECMWF IFS data.
 
 Snowfall fraction threshold for per-pixel snow/rain classification. When the snow-to-total precipitation ratio exceeds this value, the pixel is classified as snow and rendered with the snow color palette (when `snow=1` in the tile URL).
 
+Each IFS timestep stores the ratio itself (uint8, 0 = rain, 255 = snow) on the 0.1° grid. The renderer interpolates it bilinearly to every pixel and applies this threshold there, so the rain/snow edge follows the model field rather than 0.1° cells. Cells without model precipitation take the ratio of the nearest cell with precipitation, slightly smoothed, so a radar echo there gets the phase of the nearby model precipitation instead of rain. Frames and radar pins stored by earlier versions hold a boolean mask; they keep the old nearest-cell lookup until they age out.
+
 | | |
 |---|---|
 | **Default** | `0.5` |
