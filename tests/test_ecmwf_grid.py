@@ -433,7 +433,7 @@ class TestECMWFFallbackRendering:
         # zero-valued pixel is eligible for ECMWF fill.
         monkeypatch.setattr(
             renderer, "sample_coverage",
-            lambda name, lat, lon: np.zeros(lat.shape, dtype=bool),
+            lambda name, lat, lon, snow=None: np.zeros(lat.shape, dtype=bool),
         )
 
         grid = ECMWFGrid()
@@ -456,7 +456,7 @@ class TestECMWFFallbackRendering:
         from librewxr.data.regions import REGIONS
 
         # Left half of the tile is inside radar coverage; right half is outside.
-        def fake_coverage(name, lat, lon):
+        def fake_coverage(name, lat, lon, snow=None):
             mask = np.zeros(lat.shape, dtype=bool)
             mask[:, :128] = True
             return mask
@@ -483,7 +483,7 @@ class TestECMWFFallbackRendering:
 
         monkeypatch.setattr(
             renderer, "sample_coverage",
-            lambda name, lat, lon: np.zeros(lat.shape, dtype=bool),
+            lambda name, lat, lon, snow=None: np.zeros(lat.shape, dtype=bool),
         )
 
         grid = ECMWFGrid()

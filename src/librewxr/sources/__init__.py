@@ -304,3 +304,16 @@ def collect_radar_coverage_metadata(
         for region_name, polygon in contribution.coverage_polygons.items():
             coverage_polygons[region_name] = list(polygon)
     return station_map, range_overrides, coverage_polygons
+
+
+def collect_radar_snow_ranges(settings) -> dict[str, float]:
+    """Per-region snow ranges (km) of the active radar providers.
+
+    Feeds ``data.coverage.set_snow_ranges`` once the masks exist.  Later
+    providers win for a shared region key, as in
+    ``collect_radar_coverage_metadata``.
+    """
+    snow_ranges: dict[str, float] = {}
+    for contribution in collect_radar_contributions(settings):
+        snow_ranges.update(contribution.snow_range_overrides)
+    return snow_ranges

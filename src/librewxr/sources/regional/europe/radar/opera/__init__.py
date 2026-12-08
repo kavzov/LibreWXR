@@ -49,4 +49,8 @@ def radar_provider(settings) -> RadarSourceContribution | None:
         group=REGION_GROUP,
         station_map={k: list(v) for k, v in STATION_MAP.items()},
         range_overrides=dict(RANGE_OVERRIDES),
+        snow_range_overrides=(
+            {"OPERA": float(settings.opera_snow_range_km)}
+            if settings.opera_snow_range_km > 0 else {}
+        ),
     )

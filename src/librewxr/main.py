@@ -29,6 +29,7 @@ from librewxr.data.coverage import (
     build_feather_masks,
     load_masks,
     persist_masks_in_background,
+    set_snow_ranges,
 )
 from librewxr.data.master_state import (
     _apply_render_state,
@@ -46,6 +47,7 @@ from librewxr.data.worker_pulse import PULSE_INTERVAL_S, write_worker_pulse
 from librewxr.sources import (
     collect_nwp_contributions,
     collect_radar_coverage_metadata,
+    collect_radar_snow_ranges,
     collect_satellite_contributions,
     enabled_regions_with_always_on,
     nwp_grid_slug,
@@ -618,6 +620,7 @@ async def _render_only_lifespan(app: FastAPI):
                 coverage_polygons,
             ),
         )
+    set_snow_ranges(collect_radar_snow_ranges(settings))
 
     # Chain order mirrors ``collect_nwp_contributions`` (sorted by
     # priority) — only include grids that survived the snapshot drop

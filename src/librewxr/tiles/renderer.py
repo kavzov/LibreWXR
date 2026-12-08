@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from librewxr.colors.schemes import get_lut
 from librewxr.config import settings
-from librewxr.data.coverage import sample_coverage, sample_feather
+from librewxr.data.coverage import sample_coverage, sample_feather, snow_ring_present
 from librewxr.data.regions import RegionDef
 from librewxr.tiles.coordinates import (
     compute_blur_radius,
@@ -322,6 +322,17 @@ def compute_tile_geometry(
     # Align reduced-grid cells with the tile core across tile boundaries.
     pad += (-pad) % blur_downsample
 
+    # Where the model expects snow, a region with a snow range covers
+    # less: compositing and the model fill read the same snow mask.
+    coverage_snow = None
+    if has_nwp:
+        stage_started = _stage_start(stage_timings)
+        coverage_snow = tile_coverage_snow(
+            [region.name for region in regions_with_data],
+            nwp_chain, z, x, y, tile_size, pad, frame_timestamp,
+        )
+        _stage_finish(stage_timings, "snow", stage_started)
+
     # Single-region fast path (99%+ of tiles)
     if len(regions_with_data) == 1:
         region = regions_with_data[0]
@@ -334,6 +345,7 @@ def compute_tile_geometry(
         values = _composite_regions(
             frame_regions, regions_with_data, z, x, y, tile_size,
             smooth, use_blur, pad, stage_timings,
+            coverage_snow=coverage_snow,
         )
 
     # Compute the noise-floor threshold ONCE here for the radar-empty
@@ -369,7 +381,7 @@ def compute_tile_geometry(
         else:
             values = _fill_ecmwf_fallback(
                 values, regions_with_data, z, x, y, tile_size, pad, nwp_chain,
-                frame_timestamp, smooth,
+                frame_timestamp, smooth, coverage_snow=coverage_snow,
             )
         _stage_finish(stage_timings, "nwp_blend", stage_started)
 
@@ -396,7 +408,10 @@ def compute_tile_geometry(
         )
 
     snow_mask = None
-    if snow and nwp_chain is not None:
+    if snow and coverage_snow is not None:
+        # Same grid and timestamp: reuse the coverage snow mask.
+        snow_mask = coverage_snow
+    elif snow and nwp_chain is not None:
         stage_started = _stage_start(stage_timings)
         if pad > 0:
             lat_grid, lon_grid = tile_pixel_latlons_padded(z, x, y, tile_size, pad)
@@ -413,6 +428,35 @@ def compute_tile_geometry(
         blur_radius=blur_radius,
         blur_downsample=blur_downsample,
     )
+
+
+def tile_coverage_snow(
+    region_names,
+    nwp_chain,
+    z: int, x: int, y: int,
+    tile_size: int,
+    pad: int,
+    frame_timestamp: int | None,
+) -> np.ndarray | None:
+    """Model snow mask for coverage decisions, or None when it can't matter.
+
+    Only tiles that touch the snow ring of a region with a snow range
+    (``coverage.set_snow_ranges``) pay for the snow mask.  The grid is
+    the tile's (padded when ``pad > 0``) pixel grid.  None also when the
+    model has no snow there, so callers keep the static coverage.
+    """
+    if nwp_chain is None or not nwp_chain.has_data():
+        return None
+    if pad > 0:
+        lat_grid, lon_grid = tile_pixel_latlons_padded(z, x, y, tile_size, pad)
+    else:
+        lat_grid, lon_grid = tile_pixel_latlons(z, x, y, tile_size)
+    if not snow_ring_present(region_names, lat_grid, lon_grid):
+        return None
+    snow = nwp_chain.get_snow_mask(lat_grid, lon_grid, frame_timestamp)
+    if snow is None or not snow.any():
+        return None
+    return snow
 
 
 def _compute_nwp_only_geometry(
@@ -740,6 +784,7 @@ def _composite_regions(
     use_blur: bool,
     pad: int,
     stage_timings: dict[str, int] | None = None,
+    coverage_snow: np.ndarray | None = None,
 ) -> np.ndarray:
     """Composite values from multiple overlapping regions.
 
@@ -801,7 +846,7 @@ def _composite_regions(
         # Mark pixels inside this region's coverage as claimed so
         # lower-priority regions can't overwrite them — even the zeros.
         region_coverage = sample_coverage(
-            region.name, tile_lats, tile_lons
+            region.name, tile_lats, tile_lons, coverage_snow,
         )
         claimed |= region_coverage
         _stage_finish(stage_timings, "sampling", stage_started)
@@ -869,6 +914,7 @@ def _fill_ecmwf_fallback(
     nwp_chain,
     frame_timestamp: int | None = None,
     smooth: bool = False,
+    coverage_snow: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fill pixels outside radar coverage from NWP fallback.
 
@@ -892,7 +938,7 @@ def _fill_ecmwf_fallback(
     # and leave a hole (issue #24).
     covered = np.zeros(lat_grid.shape, dtype=bool)
     for region in regions_with_data:
-        covered |= sample_coverage(region.name, lat_grid, lon_grid)
+        covered |= sample_coverage(region.name, lat_grid, lon_grid, coverage_snow)
 
     uncovered = (values == 0) & ~covered
     if not uncovered.any():

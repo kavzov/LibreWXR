@@ -152,6 +152,10 @@ class RadarSourceContribution:
     + the deep-Tyrrhenian / Ionian patches where no OPERA neighbour
     reaches).
 
+    ``snow_range_overrides`` gives a station region a shorter range (km)
+    where the model expects snow: beyond it the region's dry pixels
+    go to the lower tiers, as outside its full range.
+
     ``always_enabled`` marks the contribution's regions as part of the
     effective enabled set regardless of ``LIBREWXR_ENABLED_REGIONS`` —
     the coarse global observed-precip layer (RRQPE) must keep fetching
@@ -166,6 +170,7 @@ class RadarSourceContribution:
     preempts: tuple[str, ...] = ()
     station_map: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
     range_overrides: dict[str, float] = field(default_factory=dict)
+    snow_range_overrides: dict[str, float] = field(default_factory=dict)
     coverage_polygons: dict[
         str, list[tuple[float, float]] | list[list[tuple[float, float]]],
     ] = field(default_factory=dict)

@@ -42,6 +42,7 @@ from librewxr.data.coverage import (
     build_coverage_masks,
     build_feather_masks,
     persist_masks_in_background,
+    set_snow_ranges,
 )
 from librewxr.data.fetcher import RadarFetcher
 from librewxr.data.lightning_fetcher import (
@@ -69,6 +70,7 @@ from librewxr.sources import (
     collect_nowcast_contributions,
     collect_nwp_contributions,
     collect_radar_coverage_metadata,
+    collect_radar_snow_ranges,
     collect_satellite_contributions,
     enabled_regions_with_always_on,
     nwp_grid_slug,
@@ -241,6 +243,7 @@ async def run_pipeline() -> None:
         coverage_polygons=coverage_polygons,
     )
     build_feather_masks()
+    set_snow_ranges(collect_radar_snow_ranges(settings))
     # Persist the built masks once so render workers memmap them read-only
     # instead of rebuilding ~30 MB each at boot.  Background thread: the
     # write is tens of MB and must not delay the first fetch cycle.  Keep

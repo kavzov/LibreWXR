@@ -74,8 +74,8 @@ def test_frame_tokens_round_trip_and_match_the_published_pattern():
     model = model_token("2026-12-04T06:00:00+00:00:g1:c3")
     past = past_frame_token(1796377500, 2, model)
     nowcast = nowcast_frame_token(1796378100, 1796377500, 2, model)
-    assert past == "1796377500-k1r2m202612040600g1c3"
-    assert nowcast == "1796378100-k1n1796377500v2m202612040600g1c3"
+    assert past == "1796377500-k2r2m202612040600g1c3"
+    assert nowcast == "1796378100-k2n1796377500v2m202612040600g1c3"
     pattern = re.compile(RADAR_DATA_FRAME_PATTERN)
     for token in (past, nowcast, past_frame_token(1796377500, 0, "m0")):
         assert pattern.match(token)
@@ -85,7 +85,7 @@ def test_frame_tokens_round_trip_and_match_the_published_pattern():
     assert parse_frame_token(past).time == 1796377500
     assert parse_frame_token(nowcast).period == "nowcast"
     assert parse_frame_token(nowcast).time == 1796378100
-    assert parse_frame_token(past).revision == RADAR_DATA_CONTENT_REVISION == 1
+    assert parse_frame_token(past).revision == RADAR_DATA_CONTENT_REVISION == 2
 
 
 def test_tokens_without_a_revision_are_revision_zero():
@@ -314,7 +314,7 @@ def test_dry_tile_across_the_coverage_edge_carries_the_coverage_flags():
 def bbox_coverage(monkeypatch):
     """Coverage = region bounding box, independent of station masks."""
 
-    def _bbox(name, lat, lon):
+    def _bbox(name, lat, lon, snow=None):
         region = REGIONS[name]
         return (
             (lon >= region.west) & (lon <= region.east)

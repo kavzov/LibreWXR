@@ -294,6 +294,15 @@ Base URL for the OPERA CIRRUS composite S3 bucket (European radar via MeteoGate)
 | **Default** | `https://s3.waw3-1.cloudferro.com` |
 | **Type** | string |
 
+### `LIBREWXR_OPERA_SNOW_RANGE_KM`
+
+OPERA radar range (km) where the model expects snow. Far from a radar the lowest beam passes above shallow snow showers (beam axis ~3.3 km at 175 km, ~4.1 km at 200 km at 0.5° elevation), and OPERA reports them as dry. Between this range and the full 200 km, snow pixels go to the satellite estimate (RRQPE) or the model, as outside the circle; wet OPERA pixels there stay. Rain keeps the full 200 km. The snow mask is the model's (the same one that colours snow). `0` keeps 200 km in snow too.
+
+| | |
+|---|---|
+| **Default** | `150` |
+| **Type** | float (km) |
+
 ### `LIBREWXR_MARN_BASE_URL`
 
 Base URL for the MARN/SNET (El Salvador) radar bucket on Google Cloud Storage. The source reads the `radar-images-sv` bucket anonymously under this host. Only used when `SVCOMP` or the `CENTRAL_AMERICA` group is in `LIBREWXR_ENABLED_REGIONS`.

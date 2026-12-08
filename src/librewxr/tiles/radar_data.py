@@ -53,8 +53,9 @@ RADAR_DATA_FORMAT_VERSION = 1
 # Content rules inside format v1 that v1 clients can ignore. Every frame
 # token names it (``k{revision}``), so tiles of two revisions never share a
 # URL. 1: satellite and model flags on every valid pixel, dry ones included
-# (radar coverage mask).
-RADAR_DATA_CONTENT_REVISION = 1
+# (radar coverage mask). 2: smooth coverage edge (bilinear coverage margin)
+# and the shorter OPERA range where the model expects snow.
+RADAR_DATA_CONTENT_REVISION = 2
 RADAR_DATA_TILE_SIZE = 256
 RADAR_DATA_MIN_ZOOM = 0
 # A z7 pixel is ~0.75 km at 52 N, finer than the 1 km OPERA grid. Clients
@@ -263,24 +264,49 @@ def parse_frame_token(token: str) -> FrameToken | None:
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=128)
-def radar_provenance(region_names: tuple[str, ...], z: int, x: int, y: int) -> np.ndarray:
+def radar_provenance(
+    region_names: tuple[str, ...], z: int, x: int, y: int,
+    snow: np.ndarray | None = None,
+) -> np.ndarray:
     """Satellite / model flag bits of a tile for the regions that have data.
 
     ``region_names`` must be in compositing priority order (finest first,
     as ``overlapping_regions`` returns them). A pixel belongs to the first
     region whose coverage mask covers it, exactly like the compositor's
     ``claimed`` mask; pixels no region covers are filled from the model.
-    The result is read-only and shared between frames (64 KB per tile).
+    ``snow`` is the frame's coverage snow mask on the tile grid (see
+    ``renderer.tile_coverage_snow``); it shrinks regions with a snow
+    range, as in the compositor.  Without it the result is read-only and
+    shared between frames (64 KB per tile).
     """
 
+    if snow is None:
+        return _static_radar_provenance(region_names, z, x, y)
+    flags = _radar_provenance(region_names, z, x, y, snow)
+    flags.setflags(write=False)
+    return flags
+
+
+@lru_cache(maxsize=128)
+def _static_radar_provenance(
+    region_names: tuple[str, ...], z: int, x: int, y: int,
+) -> np.ndarray:
+    flags = _radar_provenance(region_names, z, x, y, None)
+    flags.setflags(write=False)
+    return flags
+
+
+def _radar_provenance(
+    region_names: tuple[str, ...], z: int, x: int, y: int,
+    snow: np.ndarray | None,
+) -> np.ndarray:
     size = RADAR_DATA_TILE_SIZE
     flags = np.zeros((size, size), dtype=np.uint8)
     if region_names:
         lat, lon = tile_pixel_latlons(z, x, y, size)
         claimed = np.zeros((size, size), dtype=bool)
         for name in region_names:
-            covered = sample_coverage(name, lat, lon)
+            covered = sample_coverage(name, lat, lon, snow)
             region = REGIONS.get(name)
             if region is not None and region.observation_type == "satellite":
                 flags[covered & ~claimed] |= FLAG_SATELLITE
@@ -288,12 +314,11 @@ def radar_provenance(region_names: tuple[str, ...], z: int, x: int, y: int) -> n
         flags[~claimed] |= FLAG_MODEL
     else:
         flags[:] = FLAG_MODEL
-    flags.setflags(write=False)
     return flags
 
 
 def clear_radar_provenance_cache() -> None:
-    radar_provenance.cache_clear()
+    _static_radar_provenance.cache_clear()
 
 
 # ---------------------------------------------------------------------------

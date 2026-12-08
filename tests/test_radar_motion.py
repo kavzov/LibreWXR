@@ -410,7 +410,7 @@ def test_merge_while_the_ring_lags_the_frames(motion_api):
     merged[100:110, 100:110] = 64
     asyncio.run(routes.frame_store.add_frame(RadarFrame(timestamp=t1, regions={"USCOMP": merged})))
     frames = _frames(motion_api)
-    assert frames[1].startswith(f"{t1}-k1r2")
+    assert frames[1].startswith(f"{t1}-k2r2")
     assert nowcast.motion_timestamps()[-1] == t1
     response = client.get(_motion_url(frames[0], frames[1], *KENTUCKY))
     assert response.status_code == 200, response.text
