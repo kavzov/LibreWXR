@@ -6,6 +6,10 @@ Adapter around the shared ``nwp_interpolation`` helper that the
 regional NWP sources also use. Only precipitation and its snow fraction
 are interpolated; native physical weather fields remain on their actual
 valid times and are interpolated after spatial sampling by ``ECMWFGrid``.
+
+Precipitation is warped and blended as rain rate (Z-R exponent
+``ZR_B_RAIN``), not as dBZ codes: a code blend fades light precipitation
+and echo edges between the hours, and the native hour then stands out.
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import numpy as np
 
 from librewxr.data.nwp_interpolation import interpolate_run
 from librewxr.data.weather_fields import WeatherField
+from librewxr.sources.world.ifs.grid import ZR_B_RAIN
 from librewxr.sources.world.ifs.models import WeatherFrame
 
 logger = logging.getLogger(__name__)
@@ -33,7 +38,9 @@ def interpolate_timesteps(
         timesteps: Native frames. Frames without precipitation are preserved
             but do not participate in optical-flow interpolation.
         interval_seconds: Target interval between frames (default 600
-            = 10 min, matching the radar cadence).
+            = 10 min).  ``ECMWFGrid`` passes
+            ``settings.get_ecmwf_interpolation_interval()``, the radar
+            frame cadence.
 
     Returns:
         New dict containing both original and interpolated timesteps.
@@ -66,6 +73,7 @@ def interpolate_timesteps(
         target_interval_seconds=interval_seconds,
         log_label="ECMWF interpolation",
         snow_fraction=True,
+        rate_exponent=ZR_B_RAIN,
     )
 
     result = dict(timesteps)

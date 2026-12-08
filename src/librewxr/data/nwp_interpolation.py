@@ -77,6 +77,7 @@ def interpolate_run(
     downscale: int = _DEFAULT_DOWNSCALE,
     log_label: str = "NWP interpolation",
     snow_fraction: bool = False,
+    rate_exponent: float | None = None,
 ) -> tuple[
     dict[int, np.ndarray],
     dict[int, np.ndarray] | None,
@@ -108,6 +109,10 @@ def interpolate_run(
             (0 = rain, 255 = snow; IFS) rather than 0/1 masks.  Synthetic
             frames then carry the warped, blended fraction instead of a
             mask thresholded at 0.5.
+        rate_exponent: Warp and blend precipitation in the linear quantity
+            ``Z ** (1 / rate_exponent)`` (rain rate for the Z-R exponent)
+            instead of in the encoded dBZ codes.  See
+            :func:`_interpolate_precip`.  ``None`` keeps the code blend.
 
     Returns:
         Tuple of:
@@ -167,6 +172,7 @@ def interpolate_run(
 
             result_frames[interp_ts] = _interpolate_precip(
                 precip0, precip1, flow, t, xs, ys,
+                rate_exponent=rate_exponent,
             )
             if do_snow:
                 result_snow[interp_ts] = _interpolate_snow(
@@ -320,6 +326,37 @@ def _compute_flow(
     return flow
 
 
+def _rate_lut(rate_exponent: float) -> np.ndarray:
+    """float32 ``Z ** (1 / rate_exponent)`` for each uint8 dBZ code; code 0 → 0."""
+
+    lut = _RATE_LUTS.get(rate_exponent)
+    if lut is None:
+        dbz = np.arange(256, dtype=np.float64) / 2.0 - 32.0
+        lut = np.power(10.0, dbz / (10.0 * rate_exponent)).astype(np.float32)
+        lut[0] = 0.0
+        _RATE_LUTS[rate_exponent] = lut
+    return lut
+
+
+_RATE_LUTS: dict[float, np.ndarray] = {}
+
+
+def _encode_rate(values: np.ndarray, rate_exponent: float) -> np.ndarray:
+    """Inverse of :func:`_rate_lut`, rounded to the nearest code, in place.
+
+    Values that encode below code 1 (and non-positive values) become 0.
+    """
+    positive = values > 0
+    np.maximum(values, np.float32(1e-30), out=values)
+    np.log10(values, out=values)
+    values *= np.float32(20.0 * rate_exponent)
+    values += np.float32(64.5)
+    np.clip(values, 0, 255, out=values)
+    result = values.astype(np.uint8)
+    result[~positive] = 0
+    return result
+
+
 def _interpolate_precip(
     frame0: np.ndarray,
     frame1: np.ndarray,
@@ -327,13 +364,25 @@ def _interpolate_precip(
     t: float,
     xs: np.ndarray,
     ys: np.ndarray,
+    rate_exponent: float | None = None,
 ) -> np.ndarray:
     """Warp and blend two precipitation grids at time fraction t ∈ (0, 1).
 
     Forward-warps frame0 by t along the flow and backward-warps frame1
     by (1 − t) (using negated flow as an approximation of backward
     flow), then linearly blends the two warped frames.
+
+    By default the warp and the blend work on the uint8 dBZ codes, where
+    dry (code 0) counts as −32 dBZ.  Echo edges and light precipitation
+    then fade towards dry between the native frames, so the wet area
+    pulses with the native cadence.  With ``rate_exponent`` both work on
+    ``Z ** (1 / rate_exponent)`` instead: dry is 0 and the blend keeps the
+    precipitation amount (for the rain Z-R exponent, the rain rate).
     """
+    if rate_exponent is not None:
+        return _interpolate_precip_rate(
+            frame0, frame1, flow, t, xs, ys, rate_exponent,
+        )
     map0_x = xs - t * flow[..., 0]
     map0_y = ys - t * flow[..., 1]
     warped0 = cv2.remap(
@@ -357,6 +406,47 @@ def _interpolate_precip(
     # Don't hallucinate precipitation where neither warped frame has any.
     both_zero = (warped0 == 0) & (warped1 == 0)
     result = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+    result[both_zero] = 0
+    return result
+
+
+def _interpolate_precip_rate(
+    frame0: np.ndarray,
+    frame1: np.ndarray,
+    flow: np.ndarray,
+    t: float,
+    xs: np.ndarray,
+    ys: np.ndarray,
+    rate_exponent: float,
+) -> np.ndarray:
+    """:func:`_interpolate_precip` in the linear quantity (see there)."""
+
+    lut = _rate_lut(rate_exponent)
+    map_x = xs - t * flow[..., 0]
+    map_y = ys - t * flow[..., 1]
+    warped0 = cv2.remap(
+        lut[frame0], map_x, map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    del map_x, map_y
+
+    map_x = xs + (1 - t) * flow[..., 0]
+    map_y = ys + (1 - t) * flow[..., 1]
+    warped1 = cv2.remap(
+        lut[frame1], map_x, map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+    )
+    del map_x, map_y
+
+    # Don't hallucinate precipitation where neither warped frame has any.
+    both_zero = (warped0 <= 0) & (warped1 <= 0)
+    warped0 *= np.float32(1 - t)
+    warped1 *= np.float32(t)
+    warped0 += warped1
+    del warped1
+    result = _encode_rate(warped0, rate_exponent)
     result[both_zero] = 0
     return result
 

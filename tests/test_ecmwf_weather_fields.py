@@ -151,6 +151,38 @@ def loaded_grid(tmp_path: Path, monkeypatch):
     return grid, fs, base, regrid_calls
 
 
+
+def test_precipitation_is_interpolated_at_the_radar_cadence(tmp_path: Path, monkeypatch):
+    from librewxr.sources.world.ifs import interpolation as ifs_interpolation
+
+    base = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    latest, objects = _run_fixture(base)
+    monkeypatch.setattr(ifs_module, "GRID_HEIGHT", 2)
+    monkeypatch.setattr(ifs_module, "GRID_WIDTH", 4)
+    monkeypatch.setattr(ifs_module, "GRID_SHAPE", (2, 4))
+    monkeypatch.setattr(ifs_module, "OmFileReader", _FakeOmFileReader)
+    _FakeOmFileReader.objects = objects
+    monkeypatch.setattr(
+        ifs_module, "interpolate",
+        lambda raw, **_kwargs: np.asarray(raw, dtype=np.float32).reshape(2, 4),
+    )
+    monkeypatch.setattr(ifs_module.settings, "ecmwf_interpolation", True)
+    monkeypatch.setattr(ifs_module.settings, "fetch_interval", 300)
+    monkeypatch.setattr(ifs_module.settings, "weather_fields_forecast_hours", 48)
+    monkeypatch.setattr(ifs_module.settings, "weather_fields_max_timesteps", 0)
+    intervals: list[int] = []
+
+    def record(timesteps, interval_seconds=600):
+        intervals.append(interval_seconds)
+        return dict(timesteps)
+
+    monkeypatch.setattr(ifs_interpolation, "interpolate_timesteps", record)
+    grid = ECMWFGrid(cache_dir=tmp_path)
+    grid._fs = _FakeFilesystem(latest, objects)
+
+    assert grid._fetch_sync()
+    assert intervals == [300]
+
 def test_loads_all_required_fields_in_compact_separate_memmaps(loaded_grid):
     grid, fs, base, regrid_calls = loaded_grid
     native_times = grid._field_timestamps(WeatherField.TEMPERATURE_2M)

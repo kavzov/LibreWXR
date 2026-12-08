@@ -1082,7 +1082,10 @@ class ECMWFGrid:
                     interpolate_timesteps,
                 )
 
-                prepared = interpolate_timesteps(prepared)
+                prepared = interpolate_timesteps(
+                    prepared,
+                    interval_seconds=settings.get_ecmwf_interpolation_interval(),
+                )
                 prepared = {
                     ts: self._persist_frame(ref_time, frame)
                     for ts, frame in prepared.items()

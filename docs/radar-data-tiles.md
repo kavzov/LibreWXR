@@ -168,7 +168,8 @@ not from the IFS run loaded now:
 
 - Just before each state snapshot, the pipeline copies, for every frame
   that has none yet, the IFS precipitation field and snow fraction of the
-  timestep nearest the frame (the one the renderer would sample) into
+  timestep nearest the frame (the one the renderer would sample; with
+  IFS interpolated at the radar cadence, the frame's own time) into
   `{ts}_ifspin_{model}_{source_time}_precip.dat` (uint8) and
   `..._snowratio.dat` (uint8, 0 = rain, 255 = snow; pins written before
   the snow fraction was stored have a boolean `..._snow.dat` instead and

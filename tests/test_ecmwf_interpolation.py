@@ -187,3 +187,70 @@ class TestInterpolateSnow:
 
         result = _interpolate_snow(snow, snow, flow, 0.5, xs, ys)
         assert not result.any()
+
+
+class TestRateBlend:
+    """IFS frames blend as rain rate, so light precipitation stays wet."""
+
+    RAIN_B = 1.6
+
+    @staticmethod
+    def _rate(code: int, b: float) -> float:
+        return 10.0 ** ((code / 2.0 - 32.0) / (10.0 * b))
+
+    @staticmethod
+    def _code(rate: float, b: float) -> int:
+        return int(np.floor(20.0 * b * np.log10(rate) + 64.5))
+
+    def test_identical_frames_round_trip_exactly(self):
+        rng = np.random.default_rng(3)
+        frame = rng.integers(46, 256, size=(H, W), dtype=np.uint8)
+        frame[rng.random((H, W)) < 0.3] = 0
+        flow = np.zeros((H, W, 2), dtype=np.float32)
+        ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+
+        for t in (0.25, 0.5, 11 / 12):
+            result = _interpolate_frame(
+                frame, frame, flow, t, xs, ys, rate_exponent=self.RAIN_B,
+            )
+            assert np.array_equal(result, frame)
+
+    def test_light_rain_fading_out_stays_wet_at_midpoint(self):
+        """A code blend halves the code (100 → 50, below 10 dBZ); a rain-rate
+        blend halves the rate (−4.8 dB at b = 1.6)."""
+        frame0 = _make_blob(60, 120, value=100)
+        frame1 = np.zeros((H, W), dtype=np.uint8)
+        flow = np.zeros((H, W, 2), dtype=np.float32)
+        ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+
+        code_mid = _interpolate_frame(frame0, frame1, flow, 0.5, xs, ys)
+        rate_mid = _interpolate_frame(
+            frame0, frame1, flow, 0.5, xs, ys, rate_exponent=self.RAIN_B,
+        )
+        expected = self._code(0.5 * self._rate(100, self.RAIN_B), self.RAIN_B)
+        assert code_mid[60, 120] == 50
+        assert rate_mid[60, 120] == expected == 90
+        assert (rate_mid[frame0 == 0] == 0).all()
+
+    def test_both_zero_stays_zero(self):
+        frame = np.zeros((H, W), dtype=np.uint8)
+        flow = np.zeros((H, W, 2), dtype=np.float32)
+        ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+
+        result = _interpolate_frame(
+            frame, frame, flow, 0.5, xs, ys, rate_exponent=self.RAIN_B,
+        )
+        assert (result == 0).all()
+
+    def test_ifs_frames_blend_as_rain_rate(self):
+        snow = np.zeros((H, W), dtype=np.uint8)
+        ts = {
+            0: _frame(0, _make_blob(60, 120, radius=40, value=140), snow.copy()),
+            3600: _frame(3600, _make_blob(60, 120, radius=40, value=100), snow.copy()),
+        }
+
+        result = interpolate_timesteps(ts, interval_seconds=1800)
+
+        mid = result[1800].field(WeatherField.PRECIPITATION)
+        rate = 0.5 * (self._rate(140, self.RAIN_B) + self._rate(100, self.RAIN_B))
+        assert mid[60, 120] == self._code(rate, self.RAIN_B) == 131  # code blend: 120
