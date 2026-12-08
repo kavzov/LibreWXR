@@ -91,6 +91,21 @@ def test_ring_keeps_reduced_float16_flows(store, monkeypatch):
     np.testing.assert_allclose(flow[..., 1], -2.0)
 
 
+def test_rrqpe_keeps_a_finer_ring_flow(store):
+    # RRQPE's 9000 px global grid keeps 1000 px (RegionDef.motion_ring_dim);
+    # other regions keep the setting.
+    rrqpe = _uniform_flow(1.5, 0.5, shape=(650, 2250))
+    assert asyncio.run(store.record_motion(
+        1000, 1, INTERVAL,
+        {"RRQPE": rrqpe, "USCOMP": _uniform_flow(4.0, -2.0, shape=(400, 900))},
+        {"RRQPE": (3250, 9000), "USCOMP": USCOMP_SHAPE},
+    ))
+    entry = store.motion_entry(1000)
+    assert entry.flows["RRQPE"].shape[:2] == (289, 1000)
+    assert max(entry.flows["USCOMP"].shape[:2]) == settings.radar_motion_ring_dim
+    np.testing.assert_allclose(entry.flows["RRQPE"][..., 0], 1.5)
+
+
 def test_ring_never_rewrites_the_same_frame_content(store):
     assert _record(store, 1000, version=1, fx=4.0)
     assert not _record(store, 1000, version=1, fx=9.0)
@@ -520,11 +535,11 @@ def test_slot_dated_and_undated_scans_keep_the_slot_motion(monkeypatch, rrqpe_ob
     assert _scan_tiles(monkeypatch, rrqpe_observed) == [_scan_tile(1.0, 1.0)] * 2
 
 
-def test_rrqpe_scan_times_reach_the_motion_route_through_the_state(tmp_path, monkeypatch):
-    """Pipeline: the RRQPE source dates each 300 s slot by its 600 s scan.
-    Render worker: ``state.json`` brings those times with the frames and
-    the ring, and the route moves a repeated scan by zero and the next scan
-    by its whole span."""
+def test_rrqpe_slot_times_reach_the_motion_route_through_the_state(tmp_path, monkeypatch):
+    """Pipeline: the RRQPE source rebuilds each 300 s slot between its
+    600 s scans and dates it at the slot.  Render worker: ``state.json``
+    brings those times with the frames and the ring, and the route moves
+    every pair by one slot interval (no repeated scan, no double step)."""
     from datetime import datetime, timezone
 
     from librewxr.data.master_state import apply_state, dump_state, load_state
@@ -532,10 +547,13 @@ def test_rrqpe_scan_times_reach_the_motion_route_through_the_state(tmp_path, mon
     from librewxr.sources.world.rrqpe.source import RRQPESource
 
     grid = RRQPEGrid(downsample=4)
-    t2 = int(time.time()) // 600 * 600
+    # Slots whose content times are scan labels (multiples of 600 s).
+    t2 = (int(time.time()) - RRQPE_LAG_SECONDS) // 600 * 600 + RRQPE_LAG_SECONDS
     t0 = t2 - 600
-    for scan in (t0, t2):
-        grid._timesteps[scan - RRQPE_LAG_SECONDS] = np.full(grid.effective_shape, 99, np.uint8)
+    for scan, value in ((t0, 99), (t2, 101)):
+        grid._timesteps[scan - RRQPE_LAG_SECONDS] = np.full(
+            grid.effective_shape, value, np.uint8,
+        )
     grid._sorted_timestamps = sorted(grid._timesteps)
     source = RRQPESource(grid)
     region = REGIONS["RRQPE"]
@@ -569,7 +587,12 @@ def test_rrqpe_scan_times_reach_the_motion_route_through_the_state(tmp_path, mon
             asyncio.run(worker_frames.get_frame(slot)).observation_time("RRQPE")
             for slot in (t0, t0 + INTERVAL, t2)
         ]
-        assert observed == [t0, t0, t2]
+        assert observed == [t0, t0 + INTERVAL, t2]
+        values = [
+            int(asyncio.run(worker_frames.get_frame(slot)).regions["RRQPE"].flat[0])
+            for slot in (t0, t0 + INTERVAL, t2)
+        ]
+        assert values == [99, 100, 101]
 
         monkeypatch.setattr(settings, "nowcast_enabled", True)
         for name, value in {
@@ -584,15 +607,14 @@ def test_rrqpe_scan_times_reach_the_motion_route_through_the_state(tmp_path, mon
         tile = (5, 19, 10)  # central Russia: RRQPE only
         with TestClient(app, raise_server_exceptions=False) as client:
             tokens = _frames({"client": client})
-            repeat = client.get(_motion_url(tokens[0], tokens[1], *tile))
-            change = client.get(_motion_url(tokens[1], tokens[2], *tile))
-        assert repeat.status_code == 200 and change.status_code == 200
-        still = _rgba(repeat.content)
-        assert (still[..., 3] == 255).all()
-        assert (still[..., :2] == MOTION_CODEC.bias).all()
-        assert change.content == render_radar_motion_tile(
-            [(region, RegionMotion(_uniform_flow(0.5, 0.25), shape, 2.0))], *tile,
+            first = client.get(_motion_url(tokens[0], tokens[1], *tile))
+            second = client.get(_motion_url(tokens[1], tokens[2], *tile))
+        assert first.status_code == 200 and second.status_code == 200
+        one_slot = render_radar_motion_tile(
+            [(region, RegionMotion(_uniform_flow(0.5, 0.25), shape, 1.0))], *tile,
         )
+        assert first.content == one_slot
+        assert second.content == one_slot
     finally:
         for store in (worker_nowcast, nowcast):
             store.cleanup()

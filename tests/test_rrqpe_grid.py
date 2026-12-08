@@ -1011,13 +1011,13 @@ class TestFetchFrameSlotting:
         assert out2 is not None
         assert int(out2.data.flat[0]) == 103
 
-    async def test_frames_name_their_scan_on_the_frame_timeline(self):
-        """Each frame names its scan at scan time + lag: a 300 s slot
-        between two 600 s scans repeats the older scan with that scan's
-        time, and a newer neighbour served across a missing scan is dated
-        after its slot.  Radar motion tiles move by these times."""
+    async def test_frames_are_rebuilt_between_scans_and_dated_at_their_slot(self):
+        """Each 300 s slot shows the content time ``RRQPE_LAG_SECONDS``
+        before it: a slot between two 600 s scans is their blend, a missing
+        scan is bridged by its neighbours, and every frame is dated at its
+        own slot.  Radar motion tiles move every pair by one slot."""
         grid = RRQPEGrid(downsample=4)
-        floor_now, newest = self._store_scans(grid, [101, 102, 103, 104])
+        floor_now, newest = self._store_scans(grid, [101, 103, 105, 107])
         src = RRQPESource(grid)
         region = _rrqpe_region(4)
 
@@ -1026,20 +1026,20 @@ class TestFetchFrameSlotting:
             out = await src.fetch_archive_frame(region, when)
             return int(out.data.flat[0]), out.observed_at - slot
 
-        assert await serve(floor_now) == (104, 0)
-        assert await serve(floor_now - 300) == (103, -300)
-        assert await serve(floor_now - 600) == (103, 0)
-        # Scan 103 is missing: its exact slot takes the older scan, the
-        # repeat slot after it the newer neighbour.
+        assert await serve(floor_now) == (107, 0)
+        assert await serve(floor_now - 600) == (105, 0)
+        # Halfway between 105 and 107 in rain rate: code 106.
+        assert await serve(floor_now - 300) == (106, 0)
+        # Scan 105 is missing: its slot is halfway between 103 and 107.
         del grid._timesteps[newest - 600]
         grid._sorted_timestamps = sorted(grid._timesteps)
-        assert await serve(floor_now - 600) == (102, -600)
-        assert await serve(floor_now - 300) == (104, 300)
+        assert await serve(floor_now - 600) == (105, 0)
 
     async def test_scan_refresh_triggered_only_on_newest_slot(self, monkeypatch):
         """The bulk scan-store refresh runs on the minutes_ago==0 request
-        only — once per cycle — with a history window covering the whole
-        frame span plus the tolerance and one extra scan interval."""
+        only — once per cycle — with a history window covering the content
+        time of the whole frame span plus one extra scan interval (the
+        fetch window adds the tolerance)."""
         grid = RRQPEGrid(downsample=4)
         calls = []
 
@@ -1057,7 +1057,7 @@ class TestFetchFrameSlotting:
         assert len(calls) == 1
         expected_history = (
             settings.max_frames * settings.fetch_interval
-            + settings.rrqpe_match_tolerance_seconds
+            + RRQPE_LAG_SECONDS
             + SCAN_INTERVAL_SECONDS
         )
         assert calls[0]["history_seconds"] == expected_history
@@ -1091,7 +1091,7 @@ class TestFetchFrameSlotting:
         assert len(calls) == 1
         assert calls[0]["history_seconds"] == (
             settings.max_frames * 300 + 320
-            + settings.rrqpe_match_tolerance_seconds
+            + RRQPE_LAG_SECONDS
             + SCAN_INTERVAL_SECONDS
         )
 

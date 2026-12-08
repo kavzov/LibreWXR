@@ -239,20 +239,26 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   last `LIBREWXR_RADAR_MOTION_RING_SIZE` (12) cycles, reduced to
   `LIBREWXR_RADAR_MOTION_RING_DIM` (256) px on the longest side as float16 memmaps
   in the nowcast directory, keyed by the newer frame and its content
-  version. A tile maps the stored region flow into Web Mercator tile pixels
+  version. RRQPE keeps 1000 px and measures its flow on a 4500 px grid
+  (`RegionDef.motion_ring_dim`, `flow_target_dim`): on its 9000 px global
+  grid the shared 1000/256 px made the motion ~30 % short. A tile maps the stored region flow into Web Mercator tile pixels
   (the full Jacobian of the region grid, so LAEA and transverse Mercator
   regions turn correctly); no optical flow runs per request.
 - **Which flow.** A past pair takes the flow recorded when `frame1` was the
   newest observation. The flow is scaled by the span between the region's
-  observation times in the two frames, not by the frame step. RRQPE scans
-  every 600 s, so every second 5-min frame repeats a scan. A repeated scan
-  moves by zero (A = 255), and the next new scan moves by its full 600 s.
-  A region without observation times in both frames uses the frame step.
+  observation times in the two frames, not by the frame step: a source
+  that repeats its product in the next frame moves by zero there (A = 255),
+  and the next new product moves by its whole span. RRQPE scans every
+  600 s (the Meteosat part of the blend changes every 15 minutes), so its
+  frames are rebuilt between scans and dated at their own slots: every
+  RRQPE pair moves by one frame step (see `rrqpe-rollout.md`). A region
+  without observation times in both frames uses the frame step.
   A pair ending in a nowcast frame takes the flow its anchor was
   extrapolated with, scaled by the step.
 - **Range.** At z7 a 600 s span stays inside ±31.75 px up to about 130 km/h
-  at 55° N. After a missed RRQPE scan one pair can span 900–1,200 s. In a
-  strong flow its vectors then reach the limit and are shortened.
+  at 55° N. A source that misses a product can make one pair span
+  900–1,200 s; in a strong flow its vectors then reach the limit and are
+  shortened.
 - **Immutability.** The ring never rewrites an entry for the same frame
   content, and it only ever records the pipeline's newest frame. A merge
   into the newest frame changes its token, and the next cycle replaces its
