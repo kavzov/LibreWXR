@@ -1881,8 +1881,10 @@ async def _radar_motion_regions(
     extrapolated with. A ring without the pair -> 404 when it is older than
     the ring, 503 while the pipeline has not recorded it yet.
 
-    The pipeline records only its newest frame, so the entry of a frame
-    that is no longer the newest past frame is final: a later merge into
+    The pipeline records a frame while it is the newest (a cycle that
+    catches up several slots records each of them, and a restart restores
+    the previous ring), so the entry of a frame that is no longer the
+    newest past frame is final: a later merge into
     that frame (a region filled in by the next fetch) bumps the token but
     not the motion, and the entry serves every version of the frame. The
     newest frame's entry can still be replaced; another version of it ->

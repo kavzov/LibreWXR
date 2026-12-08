@@ -50,7 +50,7 @@ from librewxr.data.lightning_fetcher import (
     GOESGLMLightningFetcher,
 )
 from librewxr.data.lightning_store import LightningStore
-from librewxr.data.master_state import snapshot_state, write_state_snapshot
+from librewxr.data.master_state import load_state, snapshot_state, write_state_snapshot
 from librewxr.data.nowcast import NowcastGenerator, NowcastStore
 from librewxr.data.storm_cells import StormCellGenerator, StormCellStore
 from librewxr.data.nwp_source import NWPChain
@@ -158,6 +158,26 @@ async def _restore_cached_frames(
     )
 
 
+def restore_motion_ring(nowcast_store: NowcastStore, cache_dir: Path) -> int:
+    """Reload the previous process's radar motion ring from ``state.json``.
+
+    Without it the first snapshot of a restarted pipeline drops every
+    older motion pair, and motion tiles of the past frames answer 404
+    until the ring fills again.  A missing or unreadable state restores
+    nothing.
+    """
+    try:
+        payload = load_state(cache_dir)
+    except Exception:
+        logger.exception("Could not read state.json to restore the motion ring")
+        return 0
+    state = ((payload or {}).get("stores") or {}).get("nowcast_store")
+    restored = nowcast_store.restore_motion_ring(state)
+    if restored:
+        logger.info("Restored %d radar motion pair(s) from the last state", restored)
+    return restored
+
+
 async def run_pipeline() -> None:
     """Construct the pipeline, run until signalled, then shut down cleanly."""
     # resolve_cache_dir falls back to a stable per-host tempdir (with a
@@ -263,6 +283,7 @@ async def run_pipeline() -> None:
     # with nowcast disabled (see LIBREWXR_ARROW_FLOW_ENABLED).
     if settings.nowcast_enabled or settings.arrow_flow_enabled:
         nowcast_store = NowcastStore(cache_dir=regen_cache_dir)
+        restore_motion_ring(nowcast_store, cache_dir)
         # External nowcast contributions are only relevant to the
         # extrapolation path; skip the fetch when nowcast is off.
         nowcast_contribs = (

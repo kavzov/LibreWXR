@@ -648,6 +648,70 @@ class NowcastStore:
             self._motion_ring = ring
             return True
 
+    def restore_motion_ring(self, state: dict | None) -> int:
+        """Reload the motion ring a previous pipeline published.
+
+        A restarted pipeline starts with an empty ring, and its first
+        snapshot lets ``prune_orphan_files`` delete every older ``motion_*``
+        file: motion tiles of the past frames then answer 404 until the
+        ring fills again (an hour at 5-minute frames).  ``state`` is this
+        store's entry of the last ``state.json``.  Its files are reopened
+        from the store directory, or linked back from the state generation
+        that still holds them; an entry with a missing or damaged file is
+        skipped.  Returns the number of entries restored.
+        """
+        size = settings.radar_motion_ring_size
+        if not state or size <= 0:
+            return 0
+        source_dir = Path(state.get("memmap_dir") or self._memmap_dir)
+        ring: dict[int, MotionRingEntry] = {}
+        for info in state.get("motion_ring") or []:
+            try:
+                entry = MotionRingEntry(
+                    int(info["timestamp"]), int(info["version"]),
+                    int(info["interval"]),
+                )
+                for name, (basename, dtype_str, shape) in info["flows"].items():
+                    full = info["shapes"][name]
+                    entry.flows[name] = np.memmap(
+                        self._reclaim_motion_file(basename, source_dir),
+                        dtype=np.dtype(dtype_str), mode="r", shape=tuple(shape),
+                    )
+                    entry.shapes[name] = (int(full[0]), int(full[1]))
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                logger.warning(
+                    "Not restoring motion pair %s: %s", info.get("timestamp"), exc,
+                )
+                continue
+            ring[entry.timestamp] = entry
+        for old in sorted(ring)[:-size]:
+            del ring[old]
+        self._motion_ring = ring
+        return len(ring)
+
+    def _reclaim_motion_file(self, basename: str, source_dir: Path) -> Path:
+        """The store's own copy of a ring file named by a published state."""
+        name = Path(basename).name
+        if not (name.startswith("motion_") and name.endswith(".dat")):
+            raise ValueError(f"not a motion ring file: {basename}")
+        final = self._memmap_dir / name
+        if final.exists():
+            return final
+        source = source_dir / name
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        tmp = self._memmap_dir / f"{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            try:
+                os.link(source, tmp)
+            except OSError:
+                # Another filesystem (a volatile store directory).
+                shutil.copyfile(source, tmp)
+            os.replace(tmp, final)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return final
+
     def motion_entry(self, timestamp: int) -> MotionRingEntry | None:
         """Ring entry whose newer frame is ``timestamp``, or None."""
         return self._motion_ring.get(int(timestamp))
@@ -1013,6 +1077,39 @@ class NowcastGenerator:
         # coverage don't render.
         self._nwp_chain = nwp_chain
 
+    async def _record_motion(
+        self,
+        timestamps: list[int],
+        latest_ts: int,
+        interval: int,
+        flows: dict[str, np.ndarray],
+        shapes: dict[str, tuple[int, int]],
+    ) -> None:
+        """Record this cycle's flows for every slot it brought.
+
+        A cycle normally adds one slot.  One that catches up several (the
+        first cycle after a restart, a late fetch) also records the newest
+        flow for the slots between the ring's newest entry and
+        ``latest_ts``: without an entry their pairs would answer 404 for as
+        long as they stay in the window.  An empty ring records only
+        ``latest_ts`` rather than date one flow back over the whole window.
+        """
+        frame_version = getattr(self._store, "frame_version", None)
+
+        def version(ts: int) -> int:
+            return (frame_version(ts) if frame_version is not None else None) or 0
+
+        slots = [latest_ts]
+        recorded = self._nowcast_store.motion_timestamps()
+        size = settings.radar_motion_ring_size
+        if recorded and size > 1:
+            missed = [ts for ts in timestamps if recorded[-1] < ts < latest_ts]
+            slots = missed[-(size - 1):] + slots
+        for ts in slots:
+            await self._nowcast_store.record_motion(
+                ts, version(ts), interval, flows, shapes,
+            )
+
     async def generate(self) -> None:
         """Generate nowcast frames from distinct per-region observations.
 
@@ -1131,12 +1228,8 @@ class NowcastGenerator:
             await self._nowcast_store.replace_flows(flows)
             # Motion tiles of radar data clients advect frame pairs along
             # these flows; keep them per pair once their frames are past.
-            frame_version = getattr(self._store, "frame_version", None)
-            await self._nowcast_store.record_motion(
-                latest_ts,
-                (frame_version(latest_ts) if frame_version is not None else None) or 0,
-                interval,
-                flows,
+            await self._record_motion(
+                timestamps, latest_ts, interval, flows,
                 {
                     name: latest_frame.regions[name].shape[:2]
                     for name in flows if name in latest_frame.regions
