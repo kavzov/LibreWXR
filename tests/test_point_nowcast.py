@@ -3,6 +3,7 @@
 
 import asyncio
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -329,4 +330,35 @@ def test_stale_threshold_includes_the_fetch_lag(monkeypatch, lag, stale) -> None
         fetch_lag=lag,
     ))
     assert result["latest_age_seconds"] == 700
+    assert result["stale"] is stale
+
+
+@pytest.mark.parametrize(("native", "age", "stale"), [
+    (0, 1100, True), (600, 1100, False), (600, 1300, True),
+])
+def test_stale_threshold_covers_two_source_intervals(monkeypatch, native, age, stale) -> None:
+    """A source scanning every 600 s under 300 s frames (RRQPE) repeats its
+    scan across frames: its observation may be up to two scans old."""
+    region = _enable_test_region(monkeypatch)
+    monkeypatch.setitem(
+        REGIONS, region.name, replace(region, native_interval_seconds=native),
+    )
+    latest = int(time.time() // 300) * 300
+    observed, nowcast = _stores(latest)
+    monkeypatch.setattr(
+        "librewxr.data.point_nowcast.time.time", lambda: float(latest + age),
+    )
+    result = asyncio.run(build_point_nowcast(
+        frame_store=observed,
+        nowcast_store=nowcast,
+        enabled_regions=["TEST_POINT"],
+        lat=0.05,
+        lon=0.05,
+        radius_km=1.2,
+        past_minutes=30,
+        future_minutes=60,
+        noise_floor_dbz=10.0,
+        fetch_interval=300,
+    ))
+    assert result["latest_age_seconds"] == age
     assert result["stale"] is stale

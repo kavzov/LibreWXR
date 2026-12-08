@@ -203,6 +203,8 @@ async def build_point_nowcast(
 
     ``fetch_lag`` (``settings.fetch_lag``) delays every newest frame by that
     many seconds, so it widens the ``stale`` threshold by the same amount.
+    A source slower than the frame cadence (RRQPE scans every 600 s) repeats
+    its scan across frames, so the threshold covers two of its intervals.
     """
 
     timestamps = await frame_store.get_timestamps() if frame_store is not None else []
@@ -271,6 +273,8 @@ async def build_point_nowcast(
     latest_age_seconds = (
         max(0, now - latest_observation) if latest_observation is not None else None
     )
+    native = region.native_interval_seconds if region is not None else 0
+    stale_after = max(fetch_interval * 2, 600, native * 2) + fetch_lag
     forecast_offsets = [
         frame["minutes_offset"] for frame in frames if frame["period"] == "forecast"
     ]
@@ -285,10 +289,7 @@ async def build_point_nowcast(
         "noise_floor_dbz": noise_floor_dbz,
         "latest_observation_time": latest_observation,
         "latest_age_seconds": latest_age_seconds,
-        "stale": (
-            latest_age_seconds is None
-            or latest_age_seconds > max(fetch_interval * 2, 600) + fetch_lag
-        ),
+        "stale": latest_age_seconds is None or latest_age_seconds > stale_after,
         "history_minutes_available": max(history_offsets, default=0),
         "forecast_minutes_available": max(forecast_offsets, default=0),
         "source": _source_payload(region, lat, frames),

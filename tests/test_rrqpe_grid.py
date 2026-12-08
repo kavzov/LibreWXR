@@ -961,13 +961,18 @@ class TestFetchFrameSlotting:
         out_new = await src.fetch_frame(region, 0)
         out_mid = await src.fetch_frame(region, 10)
         out_old = await src.fetch_frame(region, 30)
-        assert [int(np.asarray(o).flat[0]) for o in (out_new, out_mid, out_old)] == [
+        assert [int(o.data.flat[0]) for o in (out_new, out_mid, out_old)] == [
             104, 103, 101,
         ]
-        assert len({id(o) for o in (out_new, out_mid, out_old)}) == 3
+        assert len({id(o.data) for o in (out_new, out_mid, out_old)}) == 3
         for o in (out_new, out_mid, out_old):
-            assert o.dtype == np.uint8
-            assert o.shape == grid.effective_shape
+            assert o.data.dtype == np.uint8
+            assert o.data.shape == grid.effective_shape
+        # Exact matches: each scan is dated at its own frame slot.
+        floor_now = _floor_now()
+        assert [o.observed_at for o in (out_new, out_mid, out_old)] == [
+            floor_now, floor_now - 600, floor_now - 1800,
+        ]
 
     async def test_fetch_frame_dead_store_declines(self, monkeypatch):
         """A scan store far from the constant-shift target (dead, ~2 h
@@ -996,14 +1001,40 @@ class TestFetchFrameSlotting:
         when = datetime.fromtimestamp(floor_now, tz=timezone.utc)
         out = await src.fetch_archive_frame(region, when)
         assert out is not None
-        assert int(np.asarray(out).flat[0]) == 104
+        assert int(out.data.flat[0]) == 104
+        assert out.observed_at == floor_now
         # Naive datetimes are treated as UTC wall-clock (house convention).
         when_naive = datetime.fromtimestamp(
             floor_now - 600, tz=timezone.utc,
         ).replace(tzinfo=None)
         out2 = await src.fetch_archive_frame(region, when_naive)
         assert out2 is not None
-        assert int(np.asarray(out2).flat[0]) == 103
+        assert int(out2.data.flat[0]) == 103
+
+    async def test_frames_name_their_scan_on_the_frame_timeline(self):
+        """Each frame names its scan at scan time + lag: a 300 s slot
+        between two 600 s scans repeats the older scan with that scan's
+        time, and a newer neighbour served across a missing scan is dated
+        after its slot.  Radar motion tiles move by these times."""
+        grid = RRQPEGrid(downsample=4)
+        floor_now, newest = self._store_scans(grid, [101, 102, 103, 104])
+        src = RRQPESource(grid)
+        region = _rrqpe_region(4)
+
+        async def serve(slot):
+            when = datetime.fromtimestamp(slot, tz=timezone.utc)
+            out = await src.fetch_archive_frame(region, when)
+            return int(out.data.flat[0]), out.observed_at - slot
+
+        assert await serve(floor_now) == (104, 0)
+        assert await serve(floor_now - 300) == (103, -300)
+        assert await serve(floor_now - 600) == (103, 0)
+        # Scan 103 is missing: its exact slot takes the older scan, the
+        # repeat slot after it the newer neighbour.
+        del grid._timesteps[newest - 600]
+        grid._sorted_timestamps = sorted(grid._timesteps)
+        assert await serve(floor_now - 600) == (102, -600)
+        assert await serve(floor_now - 300) == (104, 300)
 
     async def test_scan_refresh_triggered_only_on_newest_slot(self, monkeypatch):
         """The bulk scan-store refresh runs on the minutes_ago==0 request
