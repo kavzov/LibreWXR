@@ -184,3 +184,12 @@ def test_resolve_volatile_dir_uses_configured_path(monkeypatch, tmp_path):
     target = tmp_path / "volatile"
     monkeypatch.setattr(s, "volatile_cache_dir", str(target))
     assert resolve_volatile_dir(s) == target
+
+
+@pytest.mark.parametrize(
+    ("fetch_interval", "expected"),
+    [(300, 300), (600, 600), (900, 900), (120, 300), (420, 600), (7200, 600)],
+)
+def test_ecmwf_interpolation_interval_follows_radar_cadence(fetch_interval, expected):
+    s = Settings(_env_file=None, fetch_interval=fetch_interval)
+    assert s.get_ecmwf_interpolation_interval() == expected

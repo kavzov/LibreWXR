@@ -926,14 +926,16 @@ When set to `0` (recommended), the count is derived automatically from `LIBREWXR
 
 ### `LIBREWXR_ECMWF_INTERPOLATION`
 
-Enable optical flow interpolation of ECMWF IFS hourly data to 10-minute frames. Uses dense motion vectors (OpenCV Farneback) to animate precipitation movement between IFS hours, so the global IFS layer animates smoothly like real radar data instead of jumping hour-to-hour.
+Enable optical flow interpolation of ECMWF IFS hourly data to frames at the radar cadence. Uses dense motion vectors (OpenCV Farneback) to animate precipitation movement between IFS hours, so the global IFS layer animates smoothly like real radar data instead of jumping hour-to-hour.
+
+The frame spacing follows `LIBREWXR_FETCH_INTERVAL`: 300 s frames get a 300 s IFS step, so every radar and nowcast frame has its own model frame. The step is at least 300 s and falls back to 600 s when the fetch interval does not divide an hour. Precipitation is warped and blended as rain rate (Marshall-Palmer exponent 1.6), not as dBZ codes: a code blend treats dry as −32 dBZ, so light precipitation and echo edges faded between the hours and the wet area jumped back on every native hour.
 
 | | |
 |---|---|
 | **Default** | `true` |
 | **Type** | boolean |
 
-Adds ~130 MB RAM for synthetic frames and ~5-10 seconds of compute per IFS fetch cycle.
+Synthetic frames cost one precipitation and one snow-fraction grid each (2 × 6.5 MB, stored as memmaps). With the default four hourly IFS timesteps that is 15 frames (~235 MB) at a 600 s step and 33 frames (~460 MB) at 300 s. Interpolating them takes a few seconds per IFS preparation (on an Apple-silicon Mac 1.2 s at 600 s, 3.7 s at 300 s; the transient peak is ~0.7-0.85 GB).
 
 ### Global: NOAA RRQPE
 

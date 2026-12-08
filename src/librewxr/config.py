@@ -330,7 +330,7 @@ class Settings(BaseSettings):
     # cycle.  Set to False to fall back to linear time blending.
     regional_interpolation: bool = True
     ecmwf_max_timesteps: int = 0  # 0 = auto (derived from max_frames)
-    ecmwf_interpolation: bool = True  # Optical flow interpolation of IFS hourly data to 10-min frames
+    ecmwf_interpolation: bool = True  # Optical flow interpolation of IFS hourly data to radar-cadence frames
     # Independent native-valid-time window for global continuous weather
     # fields. It must not shrink with the radar history or precipitation
     # animation settings. 0 max timesteps means keep every actually-published
@@ -770,6 +770,20 @@ class Settings(BaseSettings):
             if self.nowcast_enabled else 0
         )
         return past_hours + future_hours + 2
+
+    def get_ecmwf_interpolation_interval(self) -> int:
+        """Spacing of the optical-flow IFS precipitation frames, in seconds.
+
+        Follows the radar frame cadence (``fetch_interval``), so each radar
+        and nowcast frame gets its own model frame: with 300 s frames and a
+        600 s IFS step, the model fill of two frames was the same and then
+        jumped.  At least 300 s (memory: one 1801×3600 precipitation and
+        snow pair per step); 600 s when the cadence does not divide an hour.
+        """
+        interval = max(int(self.fetch_interval), 300)
+        if interval > 3600 or 3600 % interval:
+            return 600
+        return interval
 
     def get_weather_fields(self):
         """Resolve configured scalar fields to native ECMWF dependencies."""
