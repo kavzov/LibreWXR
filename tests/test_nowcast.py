@@ -1306,6 +1306,35 @@ class TestArrowFlowSyncPath:
         # happened — proves the target_dim kwarg threads through.
         assert max(captured["shape"]) <= 500  # explicit, intentionally obvious
 
+    @pytest.mark.parametrize("extrapolate", [True, False])
+    def test_region_flow_target_dim_applies_to_the_nowcast_only(
+        self, monkeypatch, extrapolate,
+    ):
+        """RRQPE asks for a 4500 px flow grid (``RegionDef.flow_target_dim``);
+        other regions keep ``_TARGET_FLOW_DIM``, and the arrow-only path
+        keeps ``arrow_flow_target_dim`` for every region."""
+        from librewxr.config import settings
+        from librewxr.data import nowcast as nowcast_module
+        from librewxr.data.nowcast import _TARGET_FLOW_DIM
+
+        dims = {}
+
+        def fake_region_flow(name, data0, data1, target_dim, interval, flow_scale=1.0):
+            dims[name] = target_dim
+            return None
+
+        monkeypatch.setattr(nowcast_module, "_compute_region_flow", fake_region_flow)
+        frame = np.zeros((8, 8), dtype=np.uint8)
+        NowcastGenerator._generate_sync(
+            {"RRQPE": frame, "USCOMP": frame}, {"RRQPE": frame, "USCOMP": frame},
+            latest_ts=1000, n_steps=1, interval=600, extrapolate=extrapolate,
+        )
+        if extrapolate:
+            assert dims == {"RRQPE": 4500, "USCOMP": _TARGET_FLOW_DIM}
+        else:
+            arrow = settings.arrow_flow_target_dim
+            assert dims == {"RRQPE": arrow, "USCOMP": arrow}
+
     def test_extrapolate_true_uses_module_default_target_dim(self):
         """The nowcast-on path uses the module constant ``_TARGET_FLOW_DIM``
         (1000), so a 1600-wide grid downscales to 1000, not to 500."""

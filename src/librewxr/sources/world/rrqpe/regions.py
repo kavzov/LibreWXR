@@ -57,9 +57,15 @@ RRQPE = RegionDef(
     observation_type="satellite",
     nominal_lag_seconds=RRQPE_LAG_SECONDS,
     attribution="Precipitation data from NOAA Enterprise Rain Rate (RRQPE)",
-    # One scan per 10 min: at a 5-min fetch interval two consecutive frames
-    # carry the same scan, so motion is measured one scan apart.
+    # One scan per 10 min.  Every 5-min frame is rebuilt between scans
+    # (``resample.py``), so neighbouring frames differ; the nowcast still
+    # measures motion one scan interval apart, which halves the noise.
     native_interval_seconds=SCAN_INTERVAL_SECONDS,
+    # Flow on a 4500 px grid (0.08° per px) and a 1000 px motion ring: at
+    # the shared 1000/256 px the flow is ~30 % short (motion tiles, the
+    # nowcast and the rebuilt frames all move by this flow).
+    flow_target_dim=4500,
+    motion_ring_dim=1000,
 )
 
 

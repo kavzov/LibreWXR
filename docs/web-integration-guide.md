@@ -270,9 +270,9 @@ remains respected; no synthetic movement is added to genuinely stationary scans.
 
 Check `source.type` before calling the result radar. Outside Doppler
 coverage, the 60S-70N band is answered by the RRQPE satellite estimate
-(`"type": "satellite"`, ~4.45 km cells). Its frames carry a scan
-`source.nominal_lag_seconds` (30 minutes) older than their label, so
-"now" is a 30-35 minute old estimate. Show the requested attribution
+(`"type": "satellite"`, ~4.45 km cells). Its frames show the time
+`source.nominal_lag_seconds` (35 minutes) before their label, rebuilt
+between two satellite scans, so "now" is a 35 minute old estimate. Show the requested attribution
 (`source.attribution`) next to it. Its forecast frames extrapolate that
 lagged estimate, so give them lower confidence than radar; the
 [RRQPE rollout notes](rrqpe-rollout.md) have the details.

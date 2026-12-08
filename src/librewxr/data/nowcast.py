@@ -275,7 +275,8 @@ class MotionRingEntry:
     ``timestamp`` is the newer frame of the pair (the cycle's newest
     observation) and ``version`` its FrameStore content version.  Flows are
     float16, reduced to ``settings.radar_motion_ring_dim`` px on the longest
-    side, in full-resolution region pixels per ``interval`` seconds;
+    side (or the region's own ``RegionDef.motion_ring_dim``), in
+    full-resolution region pixels per ``interval`` seconds;
     ``shapes`` holds each region's full grid shape for the coordinate map.
     """
     timestamp: int
@@ -618,7 +619,13 @@ class NowcastStore:
             current = self._motion_ring.get(timestamp)
             if current is not None and current.version == version:
                 return False
-            max_dim = settings.radar_motion_ring_dim
+            from librewxr.data.regions import REGIONS as _ALL_REGIONS
+
+            def ring_dim(name: str) -> int:
+                region_def = _ALL_REGIONS.get(name)
+                if region_def is not None and region_def.motion_ring_dim:
+                    return region_def.motion_ring_dim
+                return settings.radar_motion_ring_dim
 
             def write() -> MotionRingEntry:
                 entry = MotionRingEntry(timestamp, version, int(interval))
@@ -628,7 +635,7 @@ class NowcastStore:
                         continue
                     entry.flows[name] = self._to_memmap(
                         f"motion_{timestamp}_v{version}_{name}",
-                        _ring_flow(flow, max_dim),
+                        _ring_flow(flow, ring_dim(name)),
                     )
                     entry.shapes[name] = (int(shape[0]), int(shape[1]))
                 return entry
@@ -1296,9 +1303,9 @@ class NowcastGenerator:
         ``prev_regions`` and ``latest_regions``, compute Farneback flow
         between the two frames, apply the coverage-degradation guard
         and the magnitude clamp, and accumulate into ``flows``.  The
-        target flow resolution is ``_TARGET_FLOW_DIM`` when
-        ``extrapolate`` is true or ``settings.arrow_flow_target_dim``
-        when false (the arrow overlay downsamples flow ~10-30x while
+        target flow resolution is ``_TARGET_FLOW_DIM`` (or the region's
+        ``RegionDef.flow_target_dim``) when ``extrapolate`` is true or
+        ``settings.arrow_flow_target_dim`` when false (the arrow overlay downsamples flow ~10-30x while
         drawing, so a high-resolution field is wasted work).  Flows are
         stored at the resolution they were COMPUTED at (≤ target dim)
         with vectors pre-scaled to full-resolution pixel units — the
@@ -1330,6 +1337,15 @@ class NowcastGenerator:
         flow_target_dim = (
             _TARGET_FLOW_DIM if extrapolate else settings.arrow_flow_target_dim
         )
+        from librewxr.data.regions import REGIONS as _ALL_REGIONS
+
+        def region_flow_dim(name: str) -> int:
+            # A region may ask for a finer nowcast flow grid (RRQPE's
+            # global 9000 px grid); the arrow-only path keeps its own.
+            region_def = _ALL_REGIONS.get(name)
+            if extrapolate and region_def is not None and region_def.flow_target_dim:
+                return region_def.flow_target_dim
+            return flow_target_dim
 
         # Pre-compute flow per region.  Regions fully served by an
         # external contribution still get a flow computed because the
@@ -1351,7 +1367,7 @@ class NowcastGenerator:
         region_results = list(_nowcast_pool().map(
             lambda r: _compute_region_flow(
                 r, prev_regions.get(r), latest_regions.get(r),
-                flow_target_dim, interval,
+                region_flow_dim(r), interval,
                 flow_scale=flow_scales.get(r, 1.0),
             ),
             latest_regions,

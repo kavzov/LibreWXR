@@ -941,7 +941,7 @@ NOAA's Enterprise Rain Rate (RRQPE) GLB-5 blend is ingested as a single coarse g
 
 It is an IR-based satellite **estimate**, not a measurement: it underestimates warm / stratiform rain, is unreliable over snow and ice surfaces, and only covers the 60°S-70°N geostationary ring. Scans publish on a 10-min cadence with ~17-min median latency.
 
-Every RRQPE frame carries the scan 30 minutes older than its label (see `LIBREWXR_RRQPE_MATCH_TOLERANCE_SECONDS`), and the optical-flow nowcast extrapolates that stale frame forward. With `LIBREWXR_FETCH_INTERVAL` below the 600-second scan cadence, consecutive frames share a scan, so the nowcast measures RRQPE motion between frames one scan (600 s) apart and scales it to the fetch interval (`RegionDef.native_interval_seconds`). Each frame records its scan time plus the 30-minute shift as the region's observation time. At a 300 s fetch interval, a frame that repeats the previous scan is 300 s older than its label, and the radar motion tiles do not move it. The fetcher does not refetch such a repeat, and the point nowcast's `stale` threshold covers two scan intervals. `/v2/radar/point-nowcast.json` labels RRQPE answers with `source.type: "satellite"` and `source.nominal_lag_seconds: 1800`. For memory figures, the nowcast analysis and an enable/rollback procedure, see [rrqpe-rollout.md](rrqpe-rollout.md).
+Every RRQPE frame shows the content time 35 minutes before its label (`RRQPE_LAG_SECONDS` = 2100 s), rebuilt between the two scans around that time, and the optical-flow nowcast extrapolates that frame forward. Scans come every 600 s, frames every `LIBREWXR_FETCH_INTERVAL` (300 s), and the Meteosat part of the blend (roughly 20° W to 80° E) changes only every 15 minutes: its :10/:40 scans repeat the previous ones byte for byte, and its :20/:50 scans are dated :15/:45. So each frame is built per 1° band of longitude: a band whose :10/:40 scans repeat dates scans by the label floored to 15 minutes, other bands by the label; a repeated scan is never used; the frame is the rain-rate blend of the scan before the content time moved forward and the scan after it moved back along their optical flow (the nowcast's own Farneback on RRQPE's 4500 px flow grid). Without the later scan (published more than ~26 minutes after its label, or a NOAA gap) the band holds the earlier scan, and the frame is final either way. Every frame is dated at its own slot, so radar motion tiles move every RRQPE pair by one frame step; the nowcast still measures RRQPE motion between frames one scan (600 s) apart and scales it to the fetch interval (`RegionDef.native_interval_seconds`). The point nowcast's `stale` threshold covers two scan intervals. `/v2/radar/point-nowcast.json` labels RRQPE answers with `source.type: "satellite"` and `source.nominal_lag_seconds: 2100`. For memory figures, the nowcast analysis and an enable/rollback procedure, see [rrqpe-rollout.md](rrqpe-rollout.md).
 
 Data is distributed under the NOAA Open Data Dissemination (NODD) program. Attribution is requested: "Precipitation data from NOAA Enterprise Rain Rate (RRQPE)". No endorsement by NOAA is implied, and don't present modified data as unaltered NOAA data. Blend inputs include JMA Himawari-9 and EUMETSAT Meteosat-9/10; courtesy attribution to the contributing agencies is appreciated but not required.
 
@@ -993,9 +993,20 @@ Integer block-averaging factor for the 0.02° native grid (1/2/4 → 0.02°/0.04
 | **Type** | integer |
 | **Values** | `1` (0.02° native) · `2` (0.04°) · `4` (0.08°) |
 
+#### `LIBREWXR_RRQPE_LABEL_TIME_LONGITUDES`
+
+Longitude ranges (`west:east` in degrees, comma-separated, e.g. `45:75`) where repeating bands date a scan by its label instead of the label floored to 15 minutes. Repeats are still skipped there, so frames do not stand, but the time between scans alternates 20 and 10 minutes. A fallback for the IODC part of the Meteosat zone if its scan phase turns out not to match the floor; empty keeps the floor wherever the :10/:40 scans repeat.
+
+| | |
+|---|---|
+| **Default** | empty |
+| **Type** | string |
+
+---
+
 #### `LIBREWXR_RRQPE_MATCH_TOLERANCE_SECONDS`
 
-Match slack around the ideal constant-shift target slot. Every frame is served the scan exactly `RRQPE_LAG_SECONDS` (30 min) its senior — a **constant shift** that keeps the frame → scan mapping deterministic 1:1, so consecutive frames step one scan per frame (no freezing, no skipping). The target 30-min-old scan is essentially always published given the product's ~13-25 min publish latency, so the target slot exists every cycle; the fib is a constant ~30 min — honest staleness over fabricated motion (previously the shift wobbled between 2-3 slots as latency varied, freezing or skipping frames). This value bounds how far the nearest stored scan may sit from that ideal target: at the default it tolerates up to ~2 consecutive missed scan slots before the region declines for the affected frames (carry-forward / NWP fill take over until the next fetch cycle heals). It is not a publish-lag cap — the shift is constant by design.
+Scan gap slack of the frame rebuild. A scan dated more than this before a frame's content time is no longer used for it, and two scans dated further apart than this + 900 s are not blended (the frame holds the older one). At the default it bridges ~2 consecutive missed scans before the region declines for the affected frames (carry-forward / NWP fill take over until the next fetch cycle heals). The fetch window keeps this much more history than the frames reach, which also covers the scans the rebuild looks at before the content time.
 
 | | |
 |---|---|
@@ -1536,7 +1547,7 @@ How many nowcast cycles of per-region optical flow the pipeline keeps for radar 
 
 ### `LIBREWXR_RADAR_MOTION_RING_DIM`
 
-Longest side, in pixels, of each region's flow in the motion ring (float16 memmaps in the nowcast directory). The flows are smooth fields: 256 px (about 48 km per pixel on USCOMP, 3 MB per ring entry over all regions) gave the same midpoint error on US convection as 500 and 1000 px.
+Longest side, in pixels, of each region's flow in the motion ring (float16 memmaps in the nowcast directory). The flows are smooth fields: 256 px (about 48 km per pixel on USCOMP, 3 MB per ring entry over all regions) gave the same midpoint error on US convection as 500 and 1000 px. A region may set its own (`RegionDef.motion_ring_dim`): RRQPE keeps 1000 px (~2.3 MB per entry), because on its 9000 px global grid 256 px left its motion ~10 % short.
 
 | | |
 |---|---|
@@ -1819,7 +1830,7 @@ The example is deliberately minimal - an override file can carry any other host-
 **Sizing.** Budget roughly:
 
 - **nowcast**: `nowcast_frames` x (sum of enabled region frame bytes + optical-flow fields) — tens of MB for a single region, ~200+ MB globally.
-- **RRQPE scan window**: `(history + tolerance) / 600 s` slots, ~29 MB each at the default `downsample=2`.
+- **RRQPE scan window**: `(history + tolerance) / 600 s` slots, ~29 MB each at the default `downsample=2` (history = `max_frames` x `fetch_interval` + `fetch_lag` + 2100 s + 600 s: about 18 slots, ~0.5 GB at 12 frames of 300 s).
 - **masks**: ~0.26 MB x (`max_frames` + `nowcast_frames`).
 - **storm cells**: ~9 KB per region.
 

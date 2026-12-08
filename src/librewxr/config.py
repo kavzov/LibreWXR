@@ -382,16 +382,22 @@ class Settings(BaseSettings):
     # (1/2/4 → 0.02°/0.04°/0.08°).  2 is the default: each decoded
     # ~117 MB float32 frame becomes a ~29 MB uint8 store.
     rrqpe_downsample: int = 2
-    # Match slack around the ideal constant-shift target slot: every frame
-    # is served the scan exactly ``RRQPE_LAG_SECONDS`` (30 min) its senior
-    # (see the RRQPE grid), and this value bounds how far the nearest
-    # stored scan may sit from that ideal target.  At the default it
-    # tolerates up to ~2 consecutive missed scan slots before the region
-    # declines for the affected frames — carry-forward / NWP fill take
-    # over until the next fetch cycle heals.  Not a publish-lag cap: the
-    # shift is constant by design.  Future/nowcast timestamps are
-    # rejected by the wall-clock observed-only gate in the RRQPE grid.
+    # Scan gap slack of the frame rebuild: every frame shows the content
+    # time ``RRQPE_LAG_SECONDS`` (35 min) before its slot, rebuilt between
+    # the scans around it (``sources/world/rrqpe/resample.py``).  A scan
+    # older than this before that time is no longer used, and two scans
+    # further apart than this + 900 s are not blended (the frame holds the
+    # older one).  At the default it bridges ~2 consecutive missed scans
+    # before the region declines for the affected frames — carry-forward /
+    # NWP fill take over until the next fetch cycle heals.  Future/nowcast
+    # timestamps are rejected by the wall-clock observed-only gate.
     rrqpe_match_tolerance_seconds: int = 1800
+    # Longitude ranges (``"west:east"``, comma-separated, degrees) whose
+    # repeating bands date a scan by its label instead of the label floored
+    # to 15 minutes.  Empty = floor every band whose repeats land on
+    # :10/:40 (the Meteosat zone).  Fallback for the IODC part (45-75° E)
+    # if its scan phase turns out different.
+    rrqpe_label_time_longitudes: str = ""
     # North American NWP source for the chain. "ifs" uses ECMWF IFS as the
     # only source (current behavior). "hrrr" prepends NOAA HRRR-subh as the
     # CONUS-priority source, falling back to IFS outside HRRR's domain.
@@ -557,7 +563,8 @@ class Settings(BaseSettings):
     # the arrow-visible quality ceiling at ~4x the speed of the 1000-pixel
     # field used for nowcast extrapolation (which feeds ``cv2.remap`` and
     # needs the pixel sharpness).  No effect when nowcast is on, since that
-    # path uses the module constant ``_TARGET_FLOW_DIM`` in nowcast.py.
+    # path uses the module constant ``_TARGET_FLOW_DIM`` in nowcast.py
+    # (or a region's own ``RegionDef.flow_target_dim``, RRQPE 4500).
     arrow_flow_target_dim: int = 500
     # Ring of past per-region radar flows for the motion tiles of radar data
     # clients (``/v2/radar/data/v1/motion/...``, docs/radar-data-tiles.md).
@@ -565,7 +572,8 @@ class Settings(BaseSettings):
     # it must cover every past frame pair the metadata lists (12 past frames
     # = 11 pairs, plus the newest flow behind the nowcast).  Each flow is
     # stored as float16 with its longest side at most ``radar_motion_ring_dim``
-    # px (256: the midpoint error on US convection matched 500 and 1000 px).
+    # px (256: the midpoint error on US convection matched 500 and 1000 px);
+    # a region may set its own ``RegionDef.motion_ring_dim`` (RRQPE 1000).
     # 0 entries disables the motion tiles.
     radar_motion_ring_size: int = Field(default=12, ge=0, le=48)
     radar_motion_ring_dim: int = Field(default=256, ge=32, le=1000)

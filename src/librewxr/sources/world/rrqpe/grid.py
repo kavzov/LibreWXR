@@ -34,16 +34,15 @@ Valid time = the filename / global-attr ``s`` timestamp (scan start,
 10-min aligned).  Median publish lag ~17 min; the configurable publish
 delay keeps the fetch window clear of not-yet-published slots.
 
-Frame → scan matching is *constant-shift relative matching*: every past
-frame is served the scan exactly ``RRQPE_LAG_SECONDS`` (30 min) its
-senior.  A constant shift keeps the frame → scan mapping deterministic
-1:1 — the target 30-min-old scan is essentially always published given
-the product's ~13-25 min publish latency, so the target slot exists every
-cycle and consecutive frames step one scan per frame (no freezing, no
-skipping).  The uniform ~30 min temporal fib is deliberate — honest
-staleness over fabricated motion: all frames show scans ~30 min older
-than their label, but animation steps smoothly and the data is still
-observational.
+Every past frame shows the content time ``RRQPE_LAG_SECONDS`` (35 min)
+before its label, rebuilt between the two scans around that time
+(``resample.py``): frames come every 300 s, scans every 600 s, and the
+Meteosat part of the blend changes only every 15 minutes, so serving a
+scan per frame would repeat it.  35 minutes leaves the scan after the
+content time ~26 minutes to publish (latency max 25.4 min over 36 hours,
+December 2026), so frames are final when first built.  The constant
+~35 min fib is deliberate — honest staleness over guessed motion: every
+frame lies between two observed scans.
 """
 from __future__ import annotations
 
@@ -97,16 +96,13 @@ GLB5_KEY_RE = re.compile(
 # slots in the fetch window.
 SCAN_INTERVAL_SECONDS = 600
 
-# Constant frame→scan shift: every frame is served the scan exactly 3
-# slots (30 min) its senior.  A FIXED shift makes the mapping
-# deterministic 1:1 — the target 30-min-old scan is essentially always
-# published given the product's ~13-25 min publish latency, so the
-# target slot exists every cycle and consecutive frames step one scan
-# per frame (no freezing, no skipping).  The fib is therefore constant
-# ~30 min (previously 15-25 min and wobbling as latency varied); scans
-# only miss on genuine NOAA scan gaps, which the match tolerance
-# absorbs.
-RRQPE_LAG_SECONDS = 3 * SCAN_INTERVAL_SECONDS
+# Constant frame → content-time shift: every frame shows the content
+# 35 min before its label.  The frame between two scans needs the later
+# one: in the Meteosat zone it is dated up to 15 min after the content
+# time and labelled up to 5 min after that, and the newest frame is built
+# ``fetch_lag`` (360 s) after its label, so 2100 s leaves it 26 min to
+# publish (30 min would leave 21: a third of those scans came later).
+RRQPE_LAG_SECONDS = 2100
 
 # Throttle between scan-store refresh passes.  The fetch cycle is 600 s,
 # but the source's lazy refresh may be invoked twice in quick succession
@@ -118,18 +114,19 @@ _REFRESH_THROTTLE_SECONDS = 120
 def _history_seconds() -> int:
     """Scan history window the scan store keeps, in seconds.
 
-    Mirrors ``RRQPESource._refresh_scans``: every slot a frame in one
-    cycle can reference after the constant shift (``max_frames``
-    intervals back), plus the match tolerance and one extra scan interval
-    so an older-neighbour fallback for the oldest frame is never evicted.
-    Used by startup rehydration so a restart re-opens exactly the window a
-    fetch pass would keep.  ``fetch_lag`` moves every slot that much
-    further back, so it widens the window by the same amount.
+    Used by ``RRQPESource._refresh_scans`` and by startup rehydration, so a
+    restart re-opens exactly the window a fetch pass would keep.  It
+    reaches the content time of the oldest frame in one cycle
+    (``max_frames`` intervals back, moved by ``fetch_lag`` and
+    ``RRQPE_LAG_SECONDS``) plus one scan interval; the fetch window adds
+    ``rrqpe_match_tolerance_seconds`` on top, which covers the scans the
+    rebuild looks at before that time (its A and the repeat detection,
+    ``resample.CLASSIFY_BEFORE_SECONDS``).
     """
     return (
         settings.max_frames * settings.fetch_interval
         + settings.fetch_lag
-        + settings.rrqpe_match_tolerance_seconds
+        + RRQPE_LAG_SECONDS
         + SCAN_INTERVAL_SECONDS
     )
 
@@ -354,6 +351,11 @@ class RRQPEGrid:
         return self._sorted_timestamps[-1]
 
     @property
+    def pixel_size(self) -> float:
+        """Degrees per pixel of the stored (downsampled) grid."""
+        return self._pixel_eff
+
+    @property
     def timestep_count(self) -> int:
         return len(self._timesteps)
 
@@ -448,17 +450,14 @@ class RRQPEGrid:
     # ── Frame → scan matching (constant shift) ────────────────────────
 
     def match_timestamp(self, timestamp: int | None) -> int | None:
-        """Constant-shift relative match: serve the frame the scan exactly
-        ``RRQPE_LAG_SECONDS`` (30 min) its senior.
+        """Nearest stored scan to a frame's content time, or None.
 
-        A FIXED shift makes the frame → scan mapping deterministic 1:1 —
-        the target 30-min-old scan is essentially always published given
-        the product's ~13-25 min publish latency, so the target slot
-        exists every cycle and consecutive frames step one scan per frame
-        (no freezing, no skipping).  The fib is constant ~30 min; the
-        match tolerance only absorbs genuine NOAA scan gaps (missed
-        slots).  The wall-clock gate remains the observed-only
-        enforcement: future/nowcast timestamps are always rejected.
+        The content time is ``timestamp - RRQPE_LAG_SECONDS``; a scan
+        further than ``rrqpe_match_tolerance_seconds`` from it does not
+        count.  Frames themselves are rebuilt between the scans around that
+        time (``resample.py``); this is the plain store lookup.  The
+        wall-clock gate is the observed-only enforcement: future/nowcast
+        timestamps are always rejected.
         """
         if timestamp is None:
             if not self._sorted_timestamps:

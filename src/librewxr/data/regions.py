@@ -43,8 +43,8 @@ class RegionDef:
     # report it so a satellite estimate is never presented as radar.
     observation_type: str = "radar"
     # Fixed design offset (seconds) between the source data time and the
-    # frame time it is served under — RRQPE serves each frame the scan
-    # 30 min its senior.  None when the region declares no fixed offset.
+    # frame time it is served under — each RRQPE frame shows the content
+    # 35 min before its slot.  None when the region declares no fixed offset.
     nominal_lag_seconds: int | None = None
     # Attribution requested by the data provider; empty when none declared.
     attribution: str = ""
@@ -54,6 +54,14 @@ class RegionDef:
     # The nowcast then measures motion between frames one native interval
     # apart.  0 = the data updates every fetch interval.
     native_interval_seconds: int = 0
+    # Longest side (px) of the grid the nowcast measures the region's
+    # optical flow on, and of the region's flow kept in the radar motion
+    # ring.  None = the shared defaults (``nowcast._TARGET_FLOW_DIM`` and
+    # ``settings.radar_motion_ring_dim``).  RRQPE's 9000 px global grid
+    # needs a finer flow than 1000 px (0.36° per px): its 10-15 min
+    # displacements are below one pixel there and come out short.
+    flow_target_dim: int | None = None
+    motion_ring_dim: int | None = None
     # Lambert Azimuthal Equal Area parameters (only used when proj="laea")
     laea_lat0: float = 0.0   # latitude of projection origin
     laea_lon0: float = 0.0   # central meridian

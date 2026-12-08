@@ -126,7 +126,7 @@ def test_point_nowcast_labels_rrqpe_as_satellite(monkeypatch) -> None:
         "type": "satellite",
         # 0.04° rows are ~4.45 km; columns shrink with cos(latitude).
         "grid_spacing_km": pytest.approx(4.45, abs=0.01),
-        "nominal_lag_seconds": 1800,
+        "nominal_lag_seconds": 2100,
         "attribution": "Precipitation data from NOAA Enterprise Rain Rate (RRQPE)",
     }
     assert [frame["period"] for frame in result["frames"]] == ["observed", "forecast"]
@@ -207,7 +207,7 @@ def test_point_nowcast_endpoint_reports_source(monkeypatch) -> None:
     source = covered.json()["source"]
     assert source["region"] == "RRQPE"
     assert source["type"] == "satellite"
-    assert source["nominal_lag_seconds"] == 1800
+    assert source["nominal_lag_seconds"] == 2100
     assert uncovered.status_code == 200
     assert uncovered.json()["source"] is None
     assert all(

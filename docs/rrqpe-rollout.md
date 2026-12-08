@@ -99,11 +99,11 @@ extrapolating it.
 
 Two caveats matter to clients:
 
-1. **Constant 30-minute lag.** A frame labelled `T` carries the scan from
-   `T - 30 min`; at a 5-min fetch interval, odd slots carry `T - 35 min`.
-   The "current" RRQPE frame is a 30-35 minute old estimate, and a forecast
-   frame labelled `T + k` is that scan extrapolated by `k`. Physically it
-   describes roughly `T + k - 30 min`.
+1. **Constant 35-minute lag.** A frame labelled `T` shows `T - 35 min`,
+   rebuilt between the two scans around that time (below). The "current"
+   RRQPE frame is a 35 minute old estimate, and a forecast frame labelled
+   `T + k` is that frame extrapolated by `k`. Physically it describes
+   roughly `T + k - 35 min`.
 2. **5-minute frames over 10-minute scans (fixed).** The nowcast used to
    take motion from the two newest frames as motion per `FETCH_INTERVAL`.
    At 300 s every other pair was one scan twice, giving zero flow and a
@@ -119,9 +119,34 @@ Two caveats matter to clients:
    newest-pair interpolation computes its own pair flow for these regions,
    so a repeated scan is not smeared. Without the older frame (cold start,
    gaps) the plain newest pair is used, as before.
+3. **Frames between scans (December 2026).** Serving one scan per 5-min
+   frame still showed stands: every other frame repeated a scan, and in the
+   Meteosat part of the blend (roughly 20° W to 80° E) the content changes
+   only every 15 minutes, so its :10/:40 scans repeat the previous ones byte
+   for byte and its :20/:50 scans carry :15/:45. Each frame is now rebuilt
+   for its content time per 1° band of longitude
+   (`sources/world/rrqpe/resample.py`): bands whose :10/:40 scans repeat
+   date scans by the label floored to 15 minutes, repeated scans are
+   skipped, and the frame blends the scans before and after in rain rate,
+   moved along their optical flow. Frames are dated at their own slot.
+   The lag grew from 30 to 35 minutes so the later scan is nearly always
+   published when the newest frame is built (publish latency p99 23.7,
+   max 25.4 min over 36 hours; 35 minutes leaves 26). Without it the frame
+   holds the earlier scan and stays final. RRQPE also measures its flow on
+   a 4500 px grid and keeps 1000 px in the motion ring
+   (`RegionDef.flow_target_dim`, `motion_ring_dim`): at the shared
+   1000/256 px its motion came out ~30 % short.
+
+   Measured on live scans (8 December 2026): no identical neighbouring
+   frames; motion-tile fit k 1.0 (Meteosat) and 1.125 (GOES, Himawari)
+   against 1.3-1.4 on the stage 1 production frames; a frame takes
+   0.2-2 s, the pipeline peak grows by ~1 GB while the 4500 px flow runs.
+   At the lowest codes the rebuilt frames hold 20-30 % more wet area than
+   the scans (a blend keeps the fringes of both); above 10 dBZ the
+   difference is 2-5 %.
 
 Recommendation: RRQPE forecast frames are now usable as motion guidance. They
-remain an extrapolated IR estimate that starts 30-35 minutes in the past, so
+remain an extrapolated IR estimate that starts 35 minutes in the past, so
 give them lower confidence than radar, especially for "rain starts/ends in N
 minutes".
 
@@ -135,7 +160,7 @@ Existing fields are unchanged and clients that ignore it keep working:
   "region": "RRQPE",
   "type": "satellite",
   "grid_spacing_km": 4.45,
-  "nominal_lag_seconds": 1800,
+  "nominal_lag_seconds": 2100,
   "attribution": "Precipitation data from NOAA Enterprise Rain Rate (RRQPE)"
 }
 ```
