@@ -247,7 +247,8 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   last `LIBREWXR_RADAR_MOTION_RING_SIZE` (12) cycles, reduced to
   `LIBREWXR_RADAR_MOTION_RING_DIM` (256) px on the longest side as float16 memmaps
   in the nowcast directory, keyed by the newer frame and its content
-  version. RRQPE keeps 1000 px and measures its flow on a 4500 px grid
+  version. A cycle that catches up several frames records the newest flow
+  for each; a restarted pipeline reloads the ring from the last `state.json`. RRQPE keeps 1000 px and measures its flow on a 4500 px grid
   (`RegionDef.motion_ring_dim`, `flow_target_dim`): on its 9000 px global
   grid the shared 1000/256 px made the motion ~30 % short. A tile maps the stored region flow into Web Mercator tile pixels
   (the full Jacobian of the region grid, so LAEA and transverse Mercator

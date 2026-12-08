@@ -24,6 +24,12 @@ from librewxr.sources.world.ifs.models import WeatherFrame
 
 logger = logging.getLogger(__name__)
 
+# Names the warp and blend behind the synthetic frames.  ``ECMWFGrid`` puts
+# it, with the interpolation step, into their file names, so frames made
+# another way are never reused from disk: change it whenever the synthetic
+# content changes.
+INTERPOLATION_METHOD = "rate"
+
 
 def interpolate_timesteps(
     timesteps: dict[int, WeatherFrame],
