@@ -1199,13 +1199,19 @@ class NowcastGenerator:
             entry = self._nowcast_store.motion_entry(ts)
             if entry is None or entry.version == version(ts):
                 continue
-            if not present[ts] - set(entry.flows):
+            missing = present[ts] - set(entry.flows)
+            if not missing:
                 continue
-            await self._nowcast_store.extend_motion(
+            extended = await self._nowcast_store.extend_motion(
                 ts, version(ts), interval,
                 {name: flow for name, flow in flows.items() if name in present[ts]},
                 shapes,
             )
+            if extended:
+                logger.info(
+                    "Extended the radar motion pair ending %d with late region(s) %s",
+                    ts, ", ".join(sorted(missing & set(flows))) or "none (no flow yet)",
+                )
 
     async def generate(self) -> None:
         """Generate nowcast frames from distinct per-region observations.
