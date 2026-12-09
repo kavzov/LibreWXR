@@ -683,3 +683,92 @@ def test_rrqpe_slot_times_reach_the_motion_route_through_the_state(tmp_path, mon
 def test_kentucky_tile_is_in_uscomp():
     lon, lat = _tile_lonlat(*KENTUCKY, np.array(128.0), np.array(128.0))
     assert -90 < float(lon) < -82 and 35 < float(lat) < 40
+
+
+# --- a region merged into an older frame after its entry ------------------
+
+
+def test_extend_motion_adds_only_the_missing_regions(store):
+    shapes = {name: (REGIONS[name].height, REGIONS[name].width) for name in SCAN_FLOWS}
+    assert asyncio.run(store.record_motion(
+        1000, 1, INTERVAL, {"RRQPE": _uniform_flow(0.5, 0.25)}, {"RRQPE": shapes["RRQPE"]},
+    ))
+    rrqpe = store.motion_entry(1000).flows["RRQPE"]
+    flows = {"OPERA": _uniform_flow(4.0, -2.0), "RRQPE": _uniform_flow(9.0, 9.0)}
+    # A cycle that measured over twice the entry's interval.
+    assert asyncio.run(store.extend_motion(1000, 2, 2 * INTERVAL, flows, shapes))
+    entry = store.motion_entry(1000)
+    assert entry.version == 2 and entry.interval == INTERVAL
+    assert entry.flows["RRQPE"] is rrqpe
+    np.testing.assert_allclose(entry.flows["OPERA"][..., 0], 2.0)
+    np.testing.assert_allclose(entry.flows["OPERA"][..., 1], -1.0)
+    assert entry.shapes["OPERA"] == shapes["OPERA"]
+    assert not asyncio.run(store.extend_motion(1000, 2, INTERVAL, flows, shapes))
+    assert not asyncio.run(store.extend_motion(1300, 1, INTERVAL, flows, shapes))
+
+
+def test_pipeline_extends_entries_of_frames_a_late_region_reached(store):
+    from librewxr.data.nowcast import NowcastGenerator
+
+    frames = FrameStore(max_frames=12)
+    t0, t1, t2 = 1200, 1500, 1800
+    tiny = np.zeros((4, 4), dtype=np.uint8)
+    shapes = {name: (REGIONS[name].height, REGIONS[name].width) for name in SCAN_FLOWS}
+    both = {name: _uniform_flow(*flow) for name, flow in SCAN_FLOWS.items()}
+    for t in (t0, t1):
+        asyncio.run(frames.add_frame(RadarFrame(timestamp=t, regions={"RRQPE": tiny})))
+    generator = NowcastGenerator(frames, store, cache=None, nowcast_contributions=[])
+    # OPERA is late: the cycle of t1 has no OPERA flow and no OPERA data.
+    asyncio.run(generator._record_motion(
+        [t0, t1], t1, INTERVAL, {"RRQPE": both["RRQPE"]}, {"RRQPE": shapes["RRQPE"]},
+    ))
+    assert set(store.motion_entry(t1).flows) == {"RRQPE"}
+    rrqpe = store.motion_entry(t1).flows["RRQPE"]
+    # OPERA is back: its late product of t1 is merged with the new slot.
+    for t in (t1, t2):
+        asyncio.run(frames.add_frame(RadarFrame(
+            timestamp=t, regions={"OPERA": tiny, "RRQPE": tiny},
+        )))
+    assert frames.frame_version(t1) == 2
+    asyncio.run(generator._record_motion([t0, t1, t2], t2, INTERVAL, both, shapes))
+    entry = store.motion_entry(t1)
+    assert entry.version == 2 and set(entry.flows) == {"OPERA", "RRQPE"}
+    assert entry.flows["RRQPE"] is rrqpe
+    np.testing.assert_allclose(entry.flows["OPERA"][..., 0], 4.0)
+    assert set(store.motion_entry(t2).flows) == {"OPERA", "RRQPE"}
+    # A merge that brings no new region leaves the entry alone.
+    asyncio.run(frames.add_frame(RadarFrame(
+        timestamp=t1, regions={"RRQPE": np.ones((4, 4), dtype=np.uint8)},
+    )))
+    asyncio.run(generator._record_motion([t0, t1, t2], t2, INTERVAL, both, shapes))
+    assert store.motion_entry(t1).version == 2
+
+
+def test_a_late_region_asks_to_retry_until_its_entry_is_extended(monkeypatch):
+    with _scan_api(monkeypatch, lambda t: t) as api:
+        client, ts = api["client"], api["ts"]
+        t1 = ts - INTERVAL
+        nowcast = routes.nowcast_store
+        shapes = {name: (REGIONS[name].height, REGIONS[name].width) for name in SCAN_FLOWS}
+        flows = {name: _uniform_flow(*flow) for name, flow in SCAN_FLOWS.items()}
+        # The entry of t1 was recorded while OPERA was late.
+        nowcast._motion_ring = {t: e for t, e in nowcast._motion_ring.items() if t != t1}
+        asyncio.run(nowcast.record_motion(
+            t1, 1, INTERVAL, {"RRQPE": flows["RRQPE"]}, {"RRQPE": shapes["RRQPE"]},
+        ))
+        asyncio.run(routes.frame_store.add_frame(RadarFrame(
+            timestamp=t1, regions={"OPERA": np.ones((4, 4), dtype=np.uint8)},
+            observed_at={"OPERA": t1},
+        )))
+        version = routes.frame_store.frame_version(t1)
+        assert version == 2
+        frames = _frames(api)
+        url = _motion_url(frames[0], frames[1], *SCAN_TILE)
+        _assert_error(client.get(url), 503)
+        # The pair after it names t1 as its older frame: its entry is whole.
+        assert client.get(_motion_url(frames[1], frames[2], *SCAN_TILE)).status_code == 200
+        assert asyncio.run(nowcast.extend_motion(t1, version, INTERVAL, flows, shapes))
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == IMMUTABLE
+        assert response.content == _scan_tile(1.0, 1.0)

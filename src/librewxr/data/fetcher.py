@@ -83,7 +83,8 @@ class RadarFetcher:
     # for re-fetch this many intervals back before being written off.
     # Without the re-fetch, the stale copy permanently masks the slot:
     # the store reports the region present, every later cycle skips it,
-    # and the animation keeps a frozen duplicate frame.
+    # and the animation keeps a frozen duplicate frame.  A region may set
+    # its own window (``RegionDef.refetch_window_seconds``).
     _CARRY_FORWARD_REFETCH_MAX_INTERVALS = 3
 
     # Debounce window for on_cycle_complete triggers (initial backfill,
@@ -94,6 +95,27 @@ class RadarFetcher:
     # per-cycle trigger burst into one invocation while cutting render-worker
     # visibility latency from ~30 s to ~5 s.
     _CYCLE_COMPLETE_DEBOUNCE_S = 5.0
+
+    def _region_def(self, name: str) -> RegionDef | None:
+        """The enabled region of that name, else the registry's."""
+        for region in self._enabled_regions:
+            if region.name == name:
+                return region
+        return REGIONS.get(name)
+
+    def _refetch_cutoff(self, name: str, newest: int, interval: int) -> int:
+        """Oldest slot whose stale copy of ``name`` is still re-fetched.
+
+        A region whose source keeps a longer archive than the default
+        recovery window (``RegionDef.refetch_window_seconds``) waits longer
+        for a late product: OPERA's archive keeps 24 h, and its backup
+        endpoint has published products 25-35 min late.
+        """
+        region = self._region_def(name)
+        window = region.refetch_window_seconds if region is not None else 0
+        if window <= 0:
+            window = self._CARRY_FORWARD_REFETCH_MAX_INTERVALS * interval
+        return newest - window
 
     def __init__(
         self,
@@ -706,27 +728,38 @@ class RadarFetcher:
 
             # Prune carry-forward provenance for slots the source archive can
             # no longer serve (or that left the store) — past that point the
-            # stale copy is final and retrying is wasted bandwidth.
-            refetch_cutoff = (
-                newest - self._CARRY_FORWARD_REFETCH_MAX_INTERVALS * interval
-            )
+            # stale copy is final and retrying is wasted bandwidth.  Each
+            # region has its own window (``_refetch_cutoff``).
+            cutoffs = {
+                name: self._refetch_cutoff(name, newest, interval)
+                for name in enabled_names | set().union(*existing_frames.values())
+            }
+            earliest_cutoff = min(cutoffs.values(), default=newest)
             # Rebuild retry provenance from persistent source times, including
             # legacy caches with unknown times. A restart must not finalize a
             # carried slot as a successful observation.
             for ts in existing_frames:
-                if ts < refetch_cutoff:
+                if ts < earliest_cutoff:
                     continue
                 frame = await self._store.get_frame(ts)
                 pending = {
                     name for name in frame.regions
-                    if _awaits_own_product(
-                        REGIONS.get(name), ts, frame.observation_time(name),
+                    if ts >= cutoffs[name] and _awaits_own_product(
+                        self._region_def(name), ts, frame.observation_time(name),
                     )
                 }
                 if pending:
                     self._carried_regions.setdefault(ts, set()).update(pending)
             for carried_ts in list(self._carried_regions):
-                if carried_ts < refetch_cutoff or carried_ts not in existing_frames:
+                names = self._carried_regions[carried_ts]
+                if carried_ts in existing_frames:
+                    names -= {
+                        name for name in names
+                        if carried_ts < cutoffs.get(
+                            name, self._refetch_cutoff(name, newest, interval),
+                        )
+                    }
+                if carried_ts not in existing_frames or not names:
                     del self._carried_regions[carried_ts]
 
             ts_and_sources: list[tuple[int, str, int | datetime]] = []

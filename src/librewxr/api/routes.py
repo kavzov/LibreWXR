@@ -1884,12 +1884,15 @@ async def _radar_motion_regions(
     The pipeline records a frame while it is the newest (a cycle that
     catches up several slots records each of them, and a restart restores
     the previous ring), so the entry of a frame that is no longer the
-    newest past frame is final: a later merge into
-    that frame (a region filled in by the next fetch) bumps the token but
-    not the motion, and the entry serves every version of the frame. The
-    newest frame's entry can still be replaced; another version of it ->
-    503 until the next cycle. (The state dump that brings a cycle's frames
-    may come minutes before the one that brings its ring entry.)
+    newest past frame is final for the regions it has: a later merge into
+    that frame (new data of a region it has) bumps the token but not the
+    motion, and the entry serves every version of the frame. A region the
+    entry lacks that the merge brought (a late source filled in) gets the
+    next cycle's flow with the new version; until then -> 503 on tiles
+    that region covers. The newest frame's entry can still be replaced;
+    another version of it -> 503 until the next cycle. (The state dump
+    that brings a cycle's frames may come minutes before the one that
+    brings its ring entry.)
     """
 
     t0, period0 = await _radar_data_resolve(frame0)
@@ -1924,11 +1927,24 @@ async def _radar_motion_regions(
         raise _WeatherDataError(404, f"No radar motion for frames {t0}-{t1}")
 
     source1, _ = await _radar_data_source(t1, period1)
+    tile_regions = overlapping_regions(z, x, y, enabled_regions)
+    if period1 == "past" and entry.version != version and any(
+        region.name in source1.regions and region.name not in entry.flows
+        for region in tile_regions
+    ):
+        # A region merged into the frame after its entry was recorded (a
+        # late source back from an outage): the pipeline gives the entry
+        # that region's flow with this version in its next cycle. Served
+        # now, the pair would stay without motion there for good.
+        raise _WeatherDataError(
+            503, f"Radar motion for frame {t1} is being extended",
+            _RADAR_DATA_RETRY_AFTER_SECONDS,
+        )
     source0 = None
     if period0 == "past" and period1 == "past":
         source0, _ = await _radar_data_source(t0, period0)
     regions = []
-    for region in overlapping_regions(z, x, y, enabled_regions):
+    for region in tile_regions:
         if region.name not in source1.regions:
             continue
         flow = entry.flows.get(region.name)

@@ -54,6 +54,14 @@ class RegionDef:
     # The nowcast then measures motion between frames one native interval
     # apart.  0 = the data updates every fetch interval.
     native_interval_seconds: int = 0
+    # How long (seconds) a slot that holds an older product of the region
+    # (the source served its previous product while the slot's own was
+    # late) keeps being re-fetched for the real one.  0 = the fetcher's
+    # default of three fetch intervals, which suits sources with a short
+    # archive; a source that keeps a long archive and publishes late now
+    # and then sets a longer window, or the copy stays in the timeline
+    # as a held frame for as long as the slot is shown.
+    refetch_window_seconds: int = 0
     # Longest side (px) of the grid the nowcast measures the region's
     # optical flow on, and of the region's flow kept in the radar motion
     # ring.  None = the shared defaults (``nowcast._TARGET_FLOW_DIM`` and

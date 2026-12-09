@@ -663,6 +663,66 @@ class NowcastStore:
             self._motion_ring = ring
             return True
 
+    async def extend_motion(
+        self,
+        timestamp: int,
+        version: int,
+        interval: int,
+        flows: dict[str, np.ndarray],
+        shapes: dict[str, tuple[int, int]],
+    ) -> bool:
+        """Give an older ring entry the regions merged into its frame since.
+
+        A region absent from a frame while it was the newest (its source
+        was late) has no flow in the frame's entry; the fetcher merges the
+        late product in later, and without a flow the region's pairs would
+        be drawn without motion for as long as they stay in the window.
+        The entry keeps its flows and takes ``flows`` for the regions it
+        lacks: the flow of the cycle that sees the merge, the closest
+        measurement there is.  ``version`` is the frame's new version;
+        its tokens are new, so no served motion tile changes.  Without a
+        flow for a missing region (no distinct observations yet) the entry
+        still takes the version, so the route stops asking to retry.
+        Returns whether the ring changed.
+        """
+        timestamp, version = int(timestamp), int(version)
+        async with self._lock:
+            current = self._motion_ring.get(timestamp)
+            if current is None or current.version == version:
+                return False
+            from librewxr.data.regions import REGIONS as _ALL_REGIONS
+
+            def write() -> MotionRingEntry:
+                entry = MotionRingEntry(
+                    timestamp, version, current.interval,
+                    dict(current.flows), dict(current.shapes),
+                )
+                scale = current.interval / interval if interval > 0 else 1.0
+                for name, flow in flows.items():
+                    shape = shapes.get(name)
+                    if name in entry.flows or shape is None:
+                        continue
+                    region_def = _ALL_REGIONS.get(name)
+                    dim = (
+                        region_def.motion_ring_dim
+                        if region_def is not None and region_def.motion_ring_dim
+                        else settings.radar_motion_ring_dim
+                    )
+                    data = np.asarray(flow, dtype=np.float32)
+                    if scale != 1.0:
+                        data = data * scale
+                    entry.flows[name] = self._to_memmap(
+                        f"motion_{timestamp}_v{version}_{name}", _ring_flow(data, dim),
+                    )
+                    entry.shapes[name] = (int(shape[0]), int(shape[1]))
+                return entry
+
+            entry = await asyncio.to_thread(write)
+            ring = dict(self._motion_ring)
+            ring[timestamp] = entry
+            self._motion_ring = ring
+            return True
+
     def restore_motion_ring(self, state: dict | None) -> int:
         """Reload the motion ring a previous pipeline published.
 
@@ -1124,6 +1184,34 @@ class NowcastGenerator:
             await self._nowcast_store.record_motion(
                 ts, version(ts), interval, flows, shapes,
             )
+
+        # Older entries whose frame gained a region since they were
+        # recorded (a source back after an outage: the fetcher merges its
+        # late products into the slots it missed) take this cycle's flow
+        # of that region; the route answers 503 for them meanwhile.
+        get_region_keys = getattr(self._store, "get_region_keys", None)
+        if get_region_keys is None:
+            return
+        present = await get_region_keys()
+        for ts in self._nowcast_store.motion_timestamps():
+            if ts in slots or ts not in present:
+                continue
+            entry = self._nowcast_store.motion_entry(ts)
+            if entry is None or entry.version == version(ts):
+                continue
+            missing = present[ts] - set(entry.flows)
+            if not missing:
+                continue
+            extended = await self._nowcast_store.extend_motion(
+                ts, version(ts), interval,
+                {name: flow for name, flow in flows.items() if name in present[ts]},
+                shapes,
+            )
+            if extended:
+                logger.info(
+                    "Extended the radar motion pair ending %d with late region(s) %s",
+                    ts, ", ".join(sorted(missing & set(flows))) or "none (no flow yet)",
+                )
 
     async def generate(self) -> None:
         """Generate nowcast frames from distinct per-region observations.
