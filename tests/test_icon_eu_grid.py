@@ -842,6 +842,41 @@ class TestProvider:
         monkeypatch.setattr(_settings, "eu_nwp_profile", profile)
         assert nwp_provider(_settings, tmp_path) is None
 
+    @pytest.mark.parametrize(("profile", "regional_enabled"), [
+        ("ifs", True),
+        ("dini_with_icon_eu", False),
+    ])
+    def test_forecast_layer_loads_icon_eu_outside_the_blend(
+        self, monkeypatch, tmp_path, profile, regional_enabled,
+    ):
+        from librewxr.config import settings as _settings
+        from librewxr.sources import collect_nwp_contributions
+
+        monkeypatch.setattr(_settings, "eu_nwp_profile", profile)
+        monkeypatch.setattr(_settings, "regional_nwp_enabled", regional_enabled)
+        monkeypatch.setattr(_settings, "icon_eu_precipitation_layer", True)
+        contribs = {c.name: c for c in collect_nwp_contributions(_settings, tmp_path)}
+        icon_eu = contribs["ICON-EU"]
+        assert icon_eu.include_in_blend is False
+        assert icon_eu.instance._blended is False
+        assert icon_eu.regional is False
+        if not regional_enabled:
+            # The regional switch still drops DINI; only the layer survives.
+            assert "DMI DINI" not in contribs
+
+    def test_forecast_layer_keeps_blending_when_the_profile_asks_for_it(
+        self, monkeypatch, tmp_path,
+    ):
+        from librewxr.config import settings as _settings
+        from librewxr.sources.regional.europe.nwp.icon_eu import nwp_provider
+
+        monkeypatch.setattr(_settings, "eu_nwp_profile", "icon_eu_only")
+        monkeypatch.setattr(_settings, "regional_nwp_enabled", True)
+        monkeypatch.setattr(_settings, "icon_eu_precipitation_layer", True)
+        contrib = nwp_provider(_settings, tmp_path)
+        assert contrib.include_in_blend is True
+        assert contrib.instance._blended is True
+
 
 async def test_native_cells_remap_and_keep_missing_area_transparent(monkeypatch):
     from librewxr.sources.regional.europe.nwp.icon_eu import native
