@@ -276,7 +276,7 @@ async def run_pipeline() -> None:
     # priority assignments.
     nwp_contribs = collect_nwp_contributions(settings, cache_dir)
     nwp_grids_by_slug = {nwp_grid_slug(c): c.instance for c in nwp_contribs}
-    nwp_chain = NWPChain([c.instance for c in nwp_contribs])
+    nwp_chain = NWPChain([c.instance for c in nwp_contribs if c.include_in_blend])
     logger.info("NWP chain: [%s]", ", ".join(s.name for s in nwp_chain.sources))
     # Past radar data tiles are filled from IFS precipitation pinned to each
     # frame when it is first built (docs/radar-data-tiles.md); the pins are

@@ -628,7 +628,7 @@ async def _render_only_lifespan(app: FastAPI):
     # dict so chain order stays stable independent of dict iteration.
     chain_sources = [
         c.instance for c in nwp_contribs
-        if nwp_grid_slug(c) in nwp_grids_by_slug
+        if c.include_in_blend and nwp_grid_slug(c) in nwp_grids_by_slug
     ]
     nwp_chain = NWPChain(chain_sources)
     logger.debug(
@@ -794,7 +794,7 @@ async def _render_only_lifespan(app: FastAPI):
                         restored_chain = NWPChain([
                             contribution.instance
                             for contribution in nwp_contribs
-                            if nwp_grid_slug(contribution) in restored_grids
+                            if contribution.include_in_blend and nwp_grid_slug(contribution) in restored_grids
                         ])
                         routes.nwp_grids = restored_grids
                         routes.nwp_chain = restored_chain

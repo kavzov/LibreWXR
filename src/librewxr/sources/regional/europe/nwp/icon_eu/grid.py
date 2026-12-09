@@ -15,8 +15,8 @@ forecast steps to recover the hourly rate and apply the same
 Marshall-Palmer Z-R conversion ECMWFGrid uses for IFS.
 
 Distribution: free public access on DWD's open-data file server, no
-auth, plain HTTPS.  Files are bzip2-compressed GRIB2, one variable per
-file, one forecast step per file.
+auth, HTTPS. Native GRIB2 cells are mapped to a regular grid once per
+forecast field using cached cell indices.
 
 Data attribution: Deutscher Wetterdienst (DWD), CC-BY-4.0.
 """
@@ -24,7 +24,6 @@ Data attribution: Deutscher Wetterdienst (DWD), CC-BY-4.0.
 from __future__ import annotations
 
 import asyncio
-import bz2
 import logging
 import re
 import shutil
@@ -38,6 +37,7 @@ import numpy as np
 from librewxr.config import settings
 from librewxr.data.memmap_guard import atomic_memmap_write
 from librewxr.data.weather_fields import WeatherFieldSourceMixin
+from .native import NativeGridRemapper
 from librewxr.sources.regional.north_america.usa.nwp.hrrr.grid import compute_snow_mask
 
 logger = logging.getLogger(__name__)
@@ -56,6 +56,7 @@ ICON_EU_LAT_MAX = 70.5    # northern grid edge (deg N)
 ICON_EU_LON_MIN = -23.5   # western grid edge (deg E)
 ICON_EU_LON_MAX = 62.5    # eastern grid edge (deg E)
 ICON_EU_PIXEL_SIZE = 0.0625
+PRECIPITATION_NO_DATA = 65535
 ICON_EU_GRID_HEIGHT = int(round((ICON_EU_LAT_MAX - ICON_EU_LAT_MIN) / ICON_EU_PIXEL_SIZE)) + 1   # 657
 ICON_EU_GRID_WIDTH  = int(round((ICON_EU_LON_MAX - ICON_EU_LON_MIN) / ICON_EU_PIXEL_SIZE)) + 1   # 1377
 
@@ -196,166 +197,11 @@ def bracket_lead_seconds(
 def file_url(run: datetime, step_hour: int, param: str) -> str:
     """Build the opendata.dwd.de URL for a single (run, step, variable) file.
 
-    ``param`` is the lowercase variable name (matches directory name);
-    the filename uses upper case.
+    The v1 directories use uppercase parameters and ISO 8601 run/step tokens.
     """
     base = settings.icon_eu_base_url.rstrip("/")
-    hh = run.strftime("%H")
-    yyyymmddhh = run.strftime("%Y%m%d%H")
-    step = f"{step_hour:03d}"
-    upper = param.upper()
-    return (
-        f"{base}/{hh}/{param}/"
-        f"icon-eu_europe_regular-lat-lon_single-level_"
-        f"{yyyymmddhh}_{step}_{upper}.grib2.bz2"
-    )
-
-
-# ── GRIB2 decode + bzip2 unpack ───────────────────────────────────────
-
-
-def decode_tp_message(grib_bytes: bytes) -> np.ndarray | None:
-    """Decode an ICON-EU ``tot_prec`` GRIB2 message into a 2D float32 array.
-
-    Returns ``None`` on parse failure.  Output shape is
-    ``(ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH)`` with row 0 at the
-    NORTHERN edge (the array is flipped vertically because cfgrib
-    returns ICON-EU with row 0 = south).
-    """
-    import xarray as xr
-
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tmp:
-            tmp.write(grib_bytes)
-            tmp_path = tmp.name
-        ds = xr.open_dataset(
-            tmp_path,
-            engine="cfgrib",
-            backend_kwargs={"indexpath": ""},
-        )
-        ds = ds.compute()
-    except Exception:
-        logger.exception("Failed to decode ICON-EU tot_prec GRIB2 message")
-        return None
-    finally:
-        if tmp_path is not None:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    # cfgrib names the variable ``tp`` (mm of accumulated precipitation).
-    if "tp" in ds.data_vars:
-        arr = ds["tp"].values
-    else:
-        for name, da in ds.data_vars.items():
-            if da.ndim == 2 and da.shape == (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH):
-                logger.warning(
-                    "ICON-EU tp variable not named 'tp' (got %r); using fallback",
-                    name,
-                )
-                arr = da.values
-                break
-        else:
-            logger.warning("ICON-EU GRIB had no recognised tot_prec field")
-            return None
-
-    if arr.shape != (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH):
-        logger.warning(
-            "ICON-EU tp has unexpected shape %s (expected %s); skipping",
-            arr.shape, (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
-        )
-        return None
-
-    # cfgrib returns row 0 at the southern edge.  Verify and flip when
-    # needed so row 0 = north matches grid_indices().
-    if "latitude" in ds.coords:
-        lat_first = float(np.asarray(ds["latitude"].values).flat[0])
-        lat_last = float(np.asarray(ds["latitude"].values).flat[-1])
-        needs_flip = lat_first < lat_last
-    else:
-        needs_flip = True
-    if needs_flip:
-        arr = np.flipud(arr)
-
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
-def decode_t_2m_message(grib_bytes: bytes) -> np.ndarray | None:
-    """Decode an ICON-EU ``T_2M`` GRIB2 message into Celsius float32.
-
-    Returns ``None`` on parse failure.  Output shape is
-    ``(ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH)`` with row 0 at the
-    NORTHERN edge.  DWD reports T_2M in Kelvin per GRIB convention;
-    we subtract 273.15 before returning so the threshold comparison
-    in ``compute_snow_mask`` runs in °C, matching every other regional
-    NWP source in the chain.
-    """
-    import xarray as xr
-
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".grib2", delete=False) as tmp:
-            tmp.write(grib_bytes)
-            tmp_path = tmp.name
-        ds = xr.open_dataset(
-            tmp_path,
-            engine="cfgrib",
-            backend_kwargs={"indexpath": ""},
-        )
-        ds = ds.compute()
-    except Exception:
-        logger.exception("Failed to decode ICON-EU T_2M GRIB2 message")
-        return None
-    finally:
-        if tmp_path is not None:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    if "t2m" in ds.data_vars:
-        arr = ds["t2m"].values
-    elif "2t" in ds.data_vars:
-        arr = ds["2t"].values
-    else:
-        for name, da in ds.data_vars.items():
-            if da.ndim == 2 and da.shape == (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH):
-                logger.warning(
-                    "ICON-EU T_2M variable not named 't2m' (got %r); using fallback",
-                    name,
-                )
-                arr = da.values
-                break
-        else:
-            logger.warning("ICON-EU GRIB had no recognised T_2M field")
-            return None
-
-    if arr.shape != (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH):
-        logger.warning(
-            "ICON-EU T_2M has unexpected shape %s (expected %s); skipping",
-            arr.shape, (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
-        )
-        return None
-
-    if "latitude" in ds.coords:
-        lat_first = float(np.asarray(ds["latitude"].values).flat[0])
-        lat_last = float(np.asarray(ds["latitude"].values).flat[-1])
-        needs_flip = lat_first < lat_last
-    else:
-        needs_flip = True
-    if needs_flip:
-        arr = np.flipud(arr)
-
-    # cfgrib returns T_2M in Kelvin; convert to Celsius for the threshold.
-    celsius = np.ascontiguousarray(arr, dtype=np.float32) - 273.15
-    return celsius
-
-
-def decompress_bz2(data: bytes) -> bytes:
-    """Decompress a bzip2-encoded GRIB2 payload."""
-    return bz2.decompress(data)
+    cycle = run.strftime("%Y-%m-%dT%H%%3A00")
+    return f"{base}/p/{param.upper()}/r/{cycle}/s/PT{step_hour:03d}H00M.grib2"
 
 
 # ── ICONEUGrid: the public NWPSource implementation ──────────────────
@@ -366,7 +212,7 @@ class ICONEUGrid(WeatherFieldSourceMixin):
 
     name = "icon_eu"
 
-    def __init__(self, cache_dir: Path | None = None):
+    def __init__(self, cache_dir: Path | None = None, *, blended: bool = True):
         # (run_ts, lead_seconds) -> uint8 dBZ-encoded array on the lat/lon grid
         self._frames: dict[tuple[int, int], np.ndarray] = {}
         # Raw accumulated tp values keyed by (run_ts, step_hour).  Kept
@@ -385,9 +231,11 @@ class ICONEUGrid(WeatherFieldSourceMixin):
         # Farneback warper after below-window synthetic frames are evicted.
         self._interpolated_runs: dict[int, frozenset[int]] = {}
         self._fetch_lock = asyncio.Lock()
+        self._native_grid = NativeGridRemapper()
+        self._blended = blended
 
         if cache_dir is not None:
-            self._memmap_dir = Path(cache_dir) / "icon_eu"
+            self._memmap_dir = Path(cache_dir) / "icon_eu_native"
             self._persistent = True
         else:
             self._memmap_dir = Path(tempfile.mkdtemp(prefix="librewxr_icon_eu_"))
@@ -406,6 +254,9 @@ class ICONEUGrid(WeatherFieldSourceMixin):
 
     def _frame_path(self, run_ts: int, lead_seconds: int) -> Path:
         return self._memmap_dir / f"r{run_ts}_l{lead_seconds}.dat"
+
+    def _amount_path(self, run_ts: int, lead_seconds: int) -> Path:
+        return self._memmap_dir / f"r{run_ts}_l{lead_seconds}_amount.dat"
 
     def _snow_frame_path(self, run_ts: int, lead_seconds: int) -> Path:
         return self._memmap_dir / f"r{run_ts}_l{lead_seconds}_snow.dat"
@@ -733,7 +584,7 @@ class ICONEUGrid(WeatherFieldSourceMixin):
             # doesn't reach) translate smoothly between bracket frames
             # instead of cross-fading.  Idempotent.
             total_interpolated = 0
-            if settings.regional_interpolation:
+            if self._blended and settings.regional_interpolation:
                 for run_ts in runs_to_consider:
                     total_interpolated += self._interpolate_run_frames(run_ts)
 
@@ -855,29 +706,13 @@ class ICONEUGrid(WeatherFieldSourceMixin):
                 )
             return 0
 
-        # Already have the encoded frame — nothing to do.
-        if (run_ts, lead_seconds) in self._frames:
+        # Recover the amount sidecar on upgrades from tile-only snapshots.
+        key = (run_ts, lead_seconds)
+        amount_path = self._amount_path(*key)
+        if key in self._frames and (not settings.icon_eu_precipitation_layer or amount_path.is_file()):
             return 0
 
-        url = file_url(run, step_hour, "tot_prec")
-        from librewxr.data.retry import retry_get
-        resp = await retry_get(client, url, log_name="ICON-EU")
-        if resp is None:
-            return -1
-        try:
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            logger.warning("ICON-EU fetch failed for %s: %s", url, e)
-            return -1
-
-        try:
-            # bz2 decompress + cfgrib decode run in a worker thread.
-            grib_bytes = await asyncio.to_thread(decompress_bz2, resp.content)
-        except Exception:
-            logger.exception("ICON-EU bz2 decompress failed for %s", url)
-            return -1
-
-        accum = await asyncio.to_thread(decode_tp_message, grib_bytes)
+        accum = await self._download_native(run, step_hour, "tot_prec", client)
         if accum is None:
             return -1
 
@@ -902,12 +737,18 @@ class ICONEUGrid(WeatherFieldSourceMixin):
             return -1
 
         rate_mm_per_hour = accum - prev
-        encoded = precip_rate_to_dbz_encoded(
-            rate_mm_per_hour,
-            dbz_offset=settings.icon_eu_dbz_offset,
-        )
-        mm = self._to_memmap(f"r{run_ts}_l{lead_seconds}", encoded)
-        self._frames[(run_ts, lead_seconds)] = mm
+        if settings.icon_eu_precipitation_layer and not amount_path.is_file():
+            # Store hundredths of a millimetre. 65535 means outside the native grid.
+            finite = np.isfinite(rate_mm_per_hour)
+            amount = np.full(rate_mm_per_hour.shape, PRECIPITATION_NO_DATA, dtype=np.uint16)
+            amount[finite] = np.rint(np.clip(rate_mm_per_hour[finite] * 100, 0, PRECIPITATION_NO_DATA - 1))
+            atomic_memmap_write(amount_path, amount, what="ICON-EU hourly precipitation")
+        if key not in self._frames:
+            encoded = precip_rate_to_dbz_encoded(
+                rate_mm_per_hour,
+                dbz_offset=settings.icon_eu_dbz_offset,
+            )
+            self._frames[key] = self._to_memmap(f"r{run_ts}_l{lead_seconds}", encoded)
         self._accum[(run_ts, step_hour)] = accum
 
         # Snow side: a separate t_2m.bz2 file at the same DWD URL
@@ -915,7 +756,7 @@ class ICONEUGrid(WeatherFieldSourceMixin):
         # (T_2M bz2's compress well).  Decode failures are non-fatal:
         # the precip frame still lands and ``get_snow_mask`` falls
         # through to the next chain source for the affected bracket.
-        if (run_ts, lead_seconds) not in self._snow_masks:
+        if self._blended and (run_ts, lead_seconds) not in self._snow_masks:
             await self._fetch_and_store_snow(run, step_hour, client)
 
         return 1
@@ -945,25 +786,7 @@ class ICONEUGrid(WeatherFieldSourceMixin):
             self._accum[(run_ts, 0)] = baseline
             return baseline
 
-        url = file_url(run, step_hour, "tot_prec")
-        from librewxr.data.retry import retry_get
-        resp = await retry_get(client, url, log_name="ICON-EU")
-        if resp is None:
-            return None
-        try:
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            logger.warning("ICON-EU accum fetch failed for %s: %s", url, e)
-            return None
-
-        try:
-            # bz2 decompress + cfgrib decode run in a worker thread.
-            grib_bytes = await asyncio.to_thread(decompress_bz2, resp.content)
-        except Exception:
-            logger.exception("ICON-EU accum bz2 decompress failed for %s", url)
-            return None
-
-        accum = await asyncio.to_thread(decode_tp_message, grib_bytes)
+        accum = await self._download_native(run, step_hour, "tot_prec", client)
         if accum is None:
             return None
 
@@ -976,32 +799,87 @@ class ICONEUGrid(WeatherFieldSourceMixin):
         step_hour: int,
         client: httpx.AsyncClient,
     ) -> None:
-        """Fetch the t_2m.bz2 file for one step and write its snow mask."""
-        from librewxr.data.retry import retry_get
+        """Fetch near-surface temperature for the step's snow mask."""
 
         run_ts = int(run.timestamp())
         lead_seconds = step_hour * BRACKET_INTERVAL_SECONDS
-        url = file_url(run, step_hour, "t_2m")
-        resp = await retry_get(client, url, log_name="ICON-EU T_2M")
-        if resp is None:
-            return
-        try:
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            logger.warning("ICON-EU T_2M fetch failed for %s: %s", url, e)
-            return
-        try:
-            grib_bytes = decompress_bz2(resp.content)
-        except Exception:
-            logger.exception("ICON-EU T_2M bz2 decompress failed for %s", url)
-            return
-        t2_celsius = decode_t_2m_message(grib_bytes)
+        t2_celsius = await self._download_native(run, step_hour, "t_2m", client)
         if t2_celsius is None:
             return
         threshold = settings.regional_snow_temp_threshold
         snow = compute_snow_mask(t2_celsius, threshold)
         mm = self._to_memmap(f"r{run_ts}_l{lead_seconds}_snow", snow)
         self._snow_masks[(run_ts, lead_seconds)] = mm
+
+    async def _download_native(self, run, step, parameter, client):
+        from librewxr.data.retry import retry_get
+
+        async def download(field, lead):
+            response = await retry_get(client, file_url(run, lead, field), log_name=f"ICON-EU {field}")
+            if response is None or not response.is_success:
+                return None
+            return response.content
+
+        content = await download(parameter, step)
+        if content is None:
+            return None
+        latitudes = ICON_EU_LAT_MAX - ICON_EU_PIXEL_SIZE * np.arange(ICON_EU_GRID_HEIGHT)
+        longitudes = ICON_EU_LON_MIN + ICON_EU_PIXEL_SIZE * np.arange(ICON_EU_GRID_WIDTH)
+        values = await self._native_grid.remap(content, download, latitudes, longitudes)
+        if values is not None and parameter == "t_2m":
+            values -= 273.15
+        return values
+
+    def precipitation_hours(self, now: int) -> list[tuple[int, int]]:
+        """Forecast hours from one run, starting with the hour containing now."""
+        hour = now // 3600 * 3600 + 3600
+        runs = sorted(
+            {run for run, _ in self._frames if now - 12 * 3600 <= run <= now},
+            reverse=True,
+        )
+        for run in runs:
+            times = []
+            for valid in range(hour, hour + 6 * 3600, 3600):
+                key = (run, valid - run)
+                if key not in self._frames or not self._amount_path(*key).is_file():
+                    break
+                times.append((run, valid))
+            if len(times) >= 2:
+                return times
+        return []
+
+    def _precipitation_amount(self, run: int, valid: int) -> np.ndarray | None:
+        lead = valid - run
+        if lead <= 0 or lead % 3600 or (run, lead) not in self._frames:
+            return None
+        try:
+            return np.memmap(self._amount_path(run, lead), dtype=np.uint16, mode="r",
+                             shape=(ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH))
+        except (OSError, ValueError):
+            return None
+
+    def sample_precipitation_hour(
+        self, run: int, valid: int, lat: np.ndarray, lon: np.ndarray,
+    ) -> np.ndarray | None:
+        amount = self._precipitation_amount(run, valid)
+        if amount is None:
+            return None
+        return _sample_precipitation_mm(amount, lat, lon)
+
+    def precipitation_point(self, now: int, latitude: float, longitude: float) -> dict | None:
+        row, col = map(round, grid_indices(latitude, longitude))
+        if not (0 <= row < ICON_EU_GRID_HEIGHT and 0 <= col < ICON_EU_GRID_WIDTH):
+            return None
+        hours = []
+        run_times = self.precipitation_hours(now)
+        for run, valid in run_times:
+            amount = self._precipitation_amount(run, valid)
+            if amount is None or amount[row, col] == PRECIPITATION_NO_DATA:
+                break
+            hours.append({"valid": valid, "amount_mm": int(amount[row, col]) / 100})
+        if not hours:
+            return None
+        return {"run": run_times[0][0], "hours": hours}
 
     # ── Eviction ──────────────────────────────────────────────────────
 
@@ -1025,6 +903,7 @@ class ICONEUGrid(WeatherFieldSourceMixin):
             self._snow_masks.pop(key, None)
             try:
                 self._frame_path(*key).unlink(missing_ok=True)
+                self._amount_path(*key).unlink(missing_ok=True)
             except OSError:
                 pass
             try:
@@ -1083,6 +962,37 @@ class ICONEUGrid(WeatherFieldSourceMixin):
 
 
 # ── Grid sampling ────────────────────────────────────────────────────
+
+
+def _sample_precipitation_mm(amount: np.ndarray, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+    """Bilinear hourly amounts. The nearest cell still defines native coverage."""
+    row, col = np.broadcast_arrays(*grid_indices(lat, lon))
+    last_row, last_col = (size - 1 for size in amount.shape)
+    inside = (row >= 0) & (row <= last_row) & (col >= 0) & (col <= last_col)
+    if not inside.any():
+        return np.full(row.shape, np.nan, dtype=np.float32)
+    row = np.clip(row, 0, last_row)
+    col = np.clip(col, 0, last_col)
+    r0, c0 = row.astype(np.intp), col.astype(np.intp)
+    r1, c1 = np.minimum(r0 + 1, last_row), np.minimum(c0 + 1, last_col)
+    dr, dc = (row - r0).astype(np.float32), (col - c0).astype(np.float32)
+    nearest = amount[np.rint(row).astype(np.intp), np.rint(col).astype(np.intp)]
+
+    numerator = np.zeros(row.shape, dtype=np.float32)
+    denominator = np.zeros_like(numerator)
+    for rows, cols, weight in (
+        (r0, c0, (1 - dr) * (1 - dc)),
+        (r0, c1, (1 - dr) * dc),
+        (r1, c0, dr * (1 - dc)),
+        (r1, c1, dr * dc),
+    ):
+        values = amount[rows, cols]
+        weight *= values != PRECIPITATION_NO_DATA
+        numerator += values * weight
+        denominator += weight
+    valid = inside & (nearest != PRECIPITATION_NO_DATA) & (denominator > 0)
+    return np.divide(numerator * np.float32(0.01), denominator,
+                     out=np.full_like(numerator, np.nan), where=valid)
 
 
 def _sample_grid(

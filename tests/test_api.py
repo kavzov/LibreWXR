@@ -944,3 +944,49 @@ def psutil_rss_mb() -> float:
     import psutil
 
     return round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+
+
+def test_icon_eu_tiles_render_the_exact_advertised_hour(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from librewxr.sources.regional.europe.nwp.icon_eu.grid import (
+        ICONEUGrid, ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH,
+    )
+
+    run = 1795953600
+    valid = run + 5 * 3600
+    grid = ICONEUGrid(cache_dir=tmp_path)
+    pixels = np.full((ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH), 110, dtype=np.uint8)
+    grid._frames = {(run, lead * 3600): pixels for lead in [5, 6]}
+    amount = np.full(pixels.shape, 23, dtype=np.uint16)
+    amount[:, :832] = 125
+    for lead in (5, 6):
+        amount.tofile(grid._amount_path(run, lead * 3600))
+    monkeypatch.setattr(settings, "icon_eu_precipitation_layer", True)
+    monkeypatch.setattr(routes, "nwp_grids", {"icon_eu_grid": grid})
+    monkeypatch.setattr(routes.time, "time", lambda: valid - 60)
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app)
+    base = "/v2/weather/icon-eu-precipitation"
+    assert client.get(f"{base}/metadata.json").json() == {"run": run, "valid_times": [valid, valid + 3600]}
+    path = f"{base}/{run}/{valid}/512/8/148/95/8.png"
+    response = client.get(f"{path}?v=2")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    rgba = Image.open(BytesIO(response.content)).convert("RGBA")
+    assert len(np.unique(np.asarray(rgba)[256], axis=0)) > 2  # Shades between two source amounts.
+    outside = client.get(path.replace("/148/", "/0/"))
+    assert Image.open(BytesIO(outside.content)).convert("RGBA").getchannel("A").getbbox() is None
+    assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+    assert client.get(path.replace(str(valid), str(valid + 600))).status_code == 404
+    assert client.get(path.replace("/148/", "/256/")).status_code == 400
+    point = client.get(f"{base}/point.json?lat=41.0138&lon=28.9497")
+    assert point.json() == {"run": run, "hours": [
+        {"valid": valid, "amount_mm": 0.23}, {"valid": valid + 3600, "amount_mm": 0.23},
+    ]}
+    grid._amount_path(run, valid - run).unlink()
+    assert client.get(path).status_code == 404
+    assert client.get(f"{base}/metadata.json").status_code == 503
+    assert client.get(f"{base}/point.json?lat=41&lon=-123").json() is None
+    assert client.get(f"{base}/point.json?lat=91&lon=0").status_code == 422

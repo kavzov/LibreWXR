@@ -203,6 +203,7 @@ class NWPContribution:
     name: str
     slug: str | None = None
     regional: bool = True
+    include_in_blend: bool = True
 
 
 @dataclass

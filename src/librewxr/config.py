@@ -437,7 +437,8 @@ class Settings(BaseSettings):
     #                           eastern Europe past Poland that DINI
     #                           doesn't reach.
     eu_nwp_profile: Literal["ifs", "icon_eu_only", "dini_only", "dini_with_icon_eu"] = "ifs"
-    icon_eu_base_url: str = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+    icon_eu_precipitation_layer: bool = False
+    icon_eu_base_url: str = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu"
     icon_eu_publish_delay_minutes: int = 240  # main runs typically publish ~3-4h after init; 4h is conservative
     # dBZ calibration shift applied after Z-R conversion of ICON-EU
     # precipitation rates.  Marshall-Palmer (Z = 200 * R^1.6) is for

@@ -93,6 +93,8 @@ from librewxr.tiles.renderer import (
     TileGeometry,
     transparent_fast_path_label,
 )
+from librewxr.tiles.coordinates import tile_pixel_latlons
+from librewxr.sources.regional.europe.nwp.icon_eu.grid import precip_rate_to_dbz_encoded
 from librewxr.tiles.motion_renderer import (
     MOTION_ENCODING,
     MOTION_RENDERER_VERSION,
@@ -2697,6 +2699,64 @@ async def radar_motion_tile(
         content_type="image/png",
         max_age=max_age,
     )
+
+
+@router.get("/v2/weather/icon-eu-precipitation/metadata.json")
+async def icon_eu_precipitation_metadata() -> Response:
+    grid = nwp_grids.get("icon_eu_grid")
+    if not settings.icon_eu_precipitation_layer or grid is None:
+        raise HTTPException(status_code=503, detail="ICON-EU precipitation unavailable")
+    hours = grid.precipitation_hours(int(time.time()))
+    if not hours:
+        raise HTTPException(status_code=503, detail="ICON-EU forecast is not ready")
+    return JSONResponse(
+        {"run": hours[0][0], "valid_times": [valid for _, valid in hours]},
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@router.get("/v2/weather/icon-eu-precipitation/point.json")
+async def icon_eu_precipitation_point(
+    lat: float = Query(ge=-90, le=90),
+    lon: float = Query(ge=-180, le=180),
+) -> Response:
+    grid = nwp_grids.get("icon_eu_grid")
+    if not settings.icon_eu_precipitation_layer or grid is None:
+        raise HTTPException(status_code=503, detail="ICON-EU precipitation unavailable")
+    data = await asyncio.to_thread(grid.precipitation_point, int(time.time()), lat, lon)
+    return JSONResponse(data, headers={"Cache-Control": "no-cache"})
+
+
+@router.get("/v2/weather/icon-eu-precipitation/{run}/{valid}/{size}/{z}/{x}/{y}/{color}.png")
+async def icon_eu_precipitation_tile(
+    request: Request,
+    run: int,
+    valid: int,
+    size: int = Path(ge=256, le=512),
+    z: int = Path(ge=0, le=10),
+    x: int = Path(ge=0),
+    y: int = Path(ge=0),
+    color: int = Path(ge=0, le=14),
+) -> Response:
+    if size not in _WEATHER_TILE_SIZES or x >= 2 ** z or y >= 2 ** z:
+        raise HTTPException(status_code=400, detail="Invalid ICON-EU tile coordinates")
+    grid = nwp_grids.get("icon_eu_grid")
+    if not settings.icon_eu_precipitation_layer or grid is None:
+        raise HTTPException(status_code=503, detail="ICON-EU precipitation unavailable")
+    def render():
+        lat, lon = tile_pixel_latlons(z, x, y, size)
+        amounts = grid.sample_precipitation_hour(run, valid, lat, lon)
+        if amounts is None:
+            return None
+        values = precip_rate_to_dbz_encoded(amounts, dbz_offset=settings.icon_eu_dbz_offset)
+        geometry = TileGeometry(values=values, snow_mask=None, tile_size=size, pad=0, blur_radius=0.0)
+        return present_tile(geometry, color, "png", display_min_dbz=settings.noise_floor_dbz)
+
+    body = await asyncio.get_running_loop().run_in_executor(present_executor, render)
+    if body is None:
+        raise HTTPException(status_code=404, detail="Unknown ICON-EU forecast hour")
+    return conditional_response(request=request, body=body, etag=compute_etag(body),
+                                content_type="image/png", max_age=3600)
 
 
 @router.get("/v2/radar/{timestamp}/{size}/{z}/{x}/{y}/{color}/{smooth_snow}.{ext}")

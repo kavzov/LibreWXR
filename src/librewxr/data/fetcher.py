@@ -592,7 +592,11 @@ class RadarFetcher:
             if sig is not None and "history_seconds" in sig.parameters:
                 kwargs["history_seconds"] = nwp_history
             if sig is not None and "horizon_seconds" in sig.parameters:
-                kwargs["horizon_seconds"] = nwp_horizon
+                kwargs["horizon_seconds"] = (
+                    max(nwp_horizon, 6 * 3600)
+                    if settings.icon_eu_precipitation_layer and grid.name == "icon_eu"
+                    else nwp_horizon
+                )
             grid_specs.append((
                 contrib.name,
                 grid,
