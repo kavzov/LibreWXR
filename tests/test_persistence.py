@@ -462,7 +462,7 @@ def _write_fake_frame(memmap_dir: Path, run_ts: int, lead: int,
         (HRDPSGrid, "hrdps", None),
         (AROMEAntillesGrid, "arome_antilles", None),
         (WRFSMNGrid, "wrf_smn", None),
-        (ICONEUGrid, "icon_eu", None),
+        (ICONEUGrid, "icon_eu_native", None),
         (DMIDiniGrid, "dmi_dini", None),
     ],
 )

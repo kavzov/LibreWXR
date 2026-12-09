@@ -18,12 +18,17 @@ __all__ = ["ICONEUGrid", "nwp_provider"]
 
 
 def nwp_provider(settings, cache_dir) -> NWPContribution | None:
-    """Return an ICON-EU contribution under ``icon_eu_only`` or ``dini_with_icon_eu``."""
+    """Load ICON-EU for blending, the dedicated forecast layer, or both."""
     profile = getattr(settings, "eu_nwp_profile", "icon_eu_only")
-    if profile not in ("icon_eu_only", "dini_with_icon_eu"):
+    include_in_blend = profile in ("icon_eu_only", "dini_with_icon_eu")
+    forecast_layer = getattr(settings, "icon_eu_precipitation_layer", False)
+    if not include_in_blend and not forecast_layer:
         return None
+    include_in_blend = include_in_blend and getattr(settings, "regional_nwp_enabled", True)
     return NWPContribution(
-        instance=ICONEUGrid(cache_dir=cache_dir),
+        instance=ICONEUGrid(cache_dir=cache_dir, blended=include_in_blend),
         priority=35,
         name="ICON-EU",
+        regional=not forecast_layer,
+        include_in_blend=include_in_blend,
     )

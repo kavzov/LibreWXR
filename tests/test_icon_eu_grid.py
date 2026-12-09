@@ -22,8 +22,6 @@ from librewxr.sources.regional.europe.nwp.icon_eu.grid import (
     STORED_INTERVAL_SECONDS,
     ICONEUGrid,
     bracket_lead_seconds,
-    decode_tp_message,
-    decode_t_2m_message,
     domain_mask,
     feather_mask,
     file_url,
@@ -146,14 +144,13 @@ class TestFileUrl:
         run = datetime(2026, 5, 1, 12, tzinfo=timezone.utc)
         url = file_url(run, 5, "tot_prec")
         assert url.endswith(
-            "/12/tot_prec/icon-eu_europe_regular-lat-lon_single-level_"
-            "2026050112_005_TOT_PREC.grib2.bz2"
+            "/p/TOT_PREC/r/2026-05-01T12%3A00/s/PT005H00M.grib2"
         )
 
     def test_step_zero_padded(self):
         run = datetime(2026, 5, 1, 0, tzinfo=timezone.utc)
         url = file_url(run, 0, "tot_prec")
-        assert "_000_" in url
+        assert url.endswith("/s/PT000H00M.grib2")
 
 
 # ── Z-R conversion ────────────────────────────────────────────────────
@@ -195,44 +192,6 @@ class TestZR:
             np.array([0.0, 0.0]), dbz_offset=10.0,
         )
         assert (encoded == 0).all()
-
-
-# ── Decode orientation ────────────────────────────────────────────────
-
-
-class TestDecodeOrientation:
-    def test_decode_flips_south_up_grib(self, monkeypatch):
-        from librewxr.sources.regional.europe.nwp.icon_eu import grid as iem
-
-        # Synthetic cfgrib output: row 0 at the SOUTHERN edge.
-        tp = np.zeros((ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH), dtype=np.float32)
-        tp[0, 100] = 5.0   # marker at south
-        tp[-1, 200] = 8.0  # marker at north
-
-        lat = np.broadcast_to(
-            np.linspace(ICON_EU_LAT_MIN, ICON_EU_LAT_MAX, ICON_EU_GRID_HEIGHT)[:, None],
-            (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
-        )
-        lon = np.broadcast_to(
-            np.linspace(-23.5, 62.5, ICON_EU_GRID_WIDTH)[None, :],
-            (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
-        )
-        import xarray as xr
-        fake_ds = xr.Dataset(
-            {"tp": (("y", "x"), tp)},
-            coords={
-                "latitude": (("y", "x"), lat),
-                "longitude": (("y", "x"), lon),
-            },
-        )
-
-        monkeypatch.setattr(xr, "open_dataset", lambda *a, **kw: fake_ds)
-
-        arr = iem.decode_tp_message(b"ignored")
-        assert arr is not None
-        # After flip: south marker (cfgrib row 0) → our row -1
-        assert arr[-1, 100] == 5.0
-        assert arr[0, 200] == 8.0
 
 
 # ── Protocol + chain ──────────────────────────────────────────────────
@@ -450,45 +409,6 @@ class TestRegionalInterpolationToggle:
         assert grid._bracket_interval() == STORED_INTERVAL_SECONDS
 
 
-# ── T_2M decode orientation ──────────────────────────────────────────
-
-
-class TestDecodeT2MOrientation:
-    """``decode_t_2m_message`` flips south-up GRIBs and converts Kelvin → Celsius."""
-
-    def test_decode_flips_south_up_and_converts_kelvin(self, monkeypatch):
-        from librewxr.sources.regional.europe.nwp.icon_eu import grid as icon_eu
-
-        # Synthetic cfgrib output in Kelvin: row 0 at southern edge.
-        # 283.15 K = +10 °C (warm south), 263.15 K = -10 °C (cold north)
-        t2 = np.full(
-            (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH), 273.15, dtype=np.float32,
-        )
-        t2[0, 100] = 283.15   # cfgrib row 0 = south
-        t2[-1, 200] = 263.15  # cfgrib row -1 = north
-
-        lat = np.linspace(
-            ICON_EU_LAT_MIN, ICON_EU_LAT_MAX, ICON_EU_GRID_HEIGHT,
-        )
-        lon = np.linspace(-23.5, 62.5, ICON_EU_GRID_WIDTH)
-
-        import xarray as xr
-        fake_ds = xr.Dataset(
-            {"t2m": (("latitude", "longitude"), t2)},
-            coords={"latitude": ("latitude", lat),
-                    "longitude": ("longitude", lon)},
-        )
-
-        monkeypatch.setattr(xr, "open_dataset", lambda *a, **kw: fake_ds)
-
-        arr = decode_t_2m_message(b"ignored")
-        assert arr is not None
-        # After flip: south marker → our row -1 (south)
-        # After Kelvin → Celsius: 283.15 K - 273.15 = 10 °C
-        assert arr[-1, 100] == pytest.approx(10.0)
-        assert arr[0, 200] == pytest.approx(-10.0)
-
-
 # ── T_2M URL ─────────────────────────────────────────────────────────
 
 
@@ -499,7 +419,7 @@ class TestT2MFileUrl:
         run = datetime(2026, 5, 14, 12, tzinfo=timezone.utc)
         url = file_url(run, 3, "t_2m")
         assert url.endswith(
-            "/12/t_2m/icon-eu_europe_regular-lat-lon_single-level_2026051412_003_T_2M.grib2.bz2"
+            "/p/T_2M/r/2026-05-14T12%3A00/s/PT003H00M.grib2"
         )
 
 
@@ -638,7 +558,7 @@ class TestSnowMaskPersistence:
         g1._latest_run_ts = run_ts
         await g1.close()
 
-        cache_dir = tmp_path / "icon_eu"
+        cache_dir = tmp_path / "icon_eu_native"
         assert (cache_dir / f"r{run_ts}_l{3*3600}.dat").exists()
         assert (cache_dir / f"r{run_ts}_l{3*3600}_snow.dat").exists()
 
@@ -658,7 +578,7 @@ class TestSnowMaskPersistence:
 
     @pytest.mark.asyncio
     async def test_orphan_snow_mask_is_removed(self, tmp_path):
-        cache_dir = tmp_path / "icon_eu"
+        cache_dir = tmp_path / "icon_eu_native"
         cache_dir.mkdir(parents=True)
         orphan = cache_dir / "r1234_l3600_snow.dat"
         size = ICON_EU_GRID_HEIGHT * ICON_EU_GRID_WIDTH
@@ -683,13 +603,13 @@ class TestSnowMaskPersistence:
         g._to_memmap(f"r{run_ts}_l3600", fake_precip)
         g._to_memmap(f"r{run_ts}_l3600_snow", fake_snow)
         mm = np.memmap(
-            tmp_path / "icon_eu" / f"r{run_ts}_l3600.dat",
+            tmp_path / "icon_eu_native" / f"r{run_ts}_l3600.dat",
             dtype=np.uint8, mode="r",
             shape=(ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
         )
         g._frames[(run_ts, 3600)] = mm
         mm_s = np.memmap(
-            tmp_path / "icon_eu" / f"r{run_ts}_l3600_snow.dat",
+            tmp_path / "icon_eu_native" / f"r{run_ts}_l3600_snow.dat",
             dtype=np.uint8, mode="r",
             shape=(ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH),
         )
@@ -699,8 +619,8 @@ class TestSnowMaskPersistence:
         g._evict_outside_window(far_future, far_future + 600)
         assert (run_ts, 3600) not in g._frames
         assert (run_ts, 3600) not in g._snow_masks
-        assert not (tmp_path / "icon_eu" / f"r{run_ts}_l3600.dat").exists()
-        assert not (tmp_path / "icon_eu" / f"r{run_ts}_l3600_snow.dat").exists()
+        assert not (tmp_path / "icon_eu_native" / f"r{run_ts}_l3600.dat").exists()
+        assert not (tmp_path / "icon_eu_native" / f"r{run_ts}_l3600_snow.dat").exists()
         await g.close()
 
 
@@ -830,6 +750,8 @@ class TestInterpolationOutputPresenceGate:
 
 
 class _FakeResp:
+    is_success = True
+
     def __init__(self, content):
         self.content = content
 
@@ -869,14 +791,10 @@ class TestWarmRestartAccumRebuild:
         # Avoid the unrelated T_2M fetch for the new step.
         g._snow_masks[(run_ts, new_step * BRACKET_INTERVAL_SECONDS)] = fake
 
-        monkeypatch.setattr(icon, "decompress_bz2", lambda b: b)
-        monkeypatch.setattr(
-            icon, "decode_tp_message",
-            lambda _b: np.full(
-                (ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH), 1.0,
-                dtype=np.float32,
-            ),
-        )
+        async def remap(*args):
+            return np.full((ICON_EU_GRID_HEIGHT, ICON_EU_GRID_WIDTH), 1.0, dtype=np.float32)
+
+        monkeypatch.setattr(g._native_grid, "remap", remap)
 
         prev_path = g._memmap_dir / f"r{run_ts}_l{prev_lead}.dat"
         mtime_before = prev_path.stat().st_mtime_ns
@@ -923,3 +841,92 @@ class TestProvider:
 
         monkeypatch.setattr(_settings, "eu_nwp_profile", profile)
         assert nwp_provider(_settings, tmp_path) is None
+
+    @pytest.mark.parametrize(("profile", "regional_enabled"), [
+        ("ifs", True),
+        ("dini_with_icon_eu", False),
+    ])
+    def test_forecast_layer_loads_icon_eu_outside_the_blend(
+        self, monkeypatch, tmp_path, profile, regional_enabled,
+    ):
+        from librewxr.config import settings as _settings
+        from librewxr.sources import collect_nwp_contributions
+
+        monkeypatch.setattr(_settings, "eu_nwp_profile", profile)
+        monkeypatch.setattr(_settings, "regional_nwp_enabled", regional_enabled)
+        monkeypatch.setattr(_settings, "icon_eu_precipitation_layer", True)
+        contribs = {c.name: c for c in collect_nwp_contributions(_settings, tmp_path)}
+        icon_eu = contribs["ICON-EU"]
+        assert icon_eu.include_in_blend is False
+        assert icon_eu.instance._blended is False
+        assert icon_eu.regional is False
+        if not regional_enabled:
+            # The regional switch still drops DINI; only the layer survives.
+            assert "DMI DINI" not in contribs
+
+    def test_forecast_layer_keeps_blending_when_the_profile_asks_for_it(
+        self, monkeypatch, tmp_path,
+    ):
+        from librewxr.config import settings as _settings
+        from librewxr.sources.regional.europe.nwp.icon_eu import nwp_provider
+
+        monkeypatch.setattr(_settings, "eu_nwp_profile", "icon_eu_only")
+        monkeypatch.setattr(_settings, "regional_nwp_enabled", True)
+        monkeypatch.setattr(_settings, "icon_eu_precipitation_layer", True)
+        contrib = nwp_provider(_settings, tmp_path)
+        assert contrib.include_in_blend is True
+        assert contrib.instance._blended is True
+
+
+async def test_native_cells_remap_and_keep_missing_area_transparent(monkeypatch):
+    from librewxr.sources.regional.europe.nwp.icon_eu import native
+
+    values = {b"lat": [41.0, 41.0], b"lon": [29.0, 29.09], b"rain": [1.0, 0.0]}
+    monkeypatch.setattr(native, "_decode", lambda data: (62, np.array(values[data])))
+    calls = []
+
+    async def download(name, lead):
+        calls.append((name, lead))
+        return name[1:].encode()
+
+    remapper = native.NativeGridRemapper()
+    args = (b"rain", download, np.array([41.0]), np.array([29.0, 29.09, 35.0]))
+    for _ in range(2):
+        result = await remapper.remap(*args)
+        assert result[0, :2].tolist() == [1.0, 0.0]
+        assert np.isnan(result[0, 2])
+    assert calls == [("clat", 0), ("clon", 0)]
+
+
+async def test_precipitation_hours_use_one_run_and_skip_interpolated_frames(tmp_path):
+    grid = ICONEUGrid(cache_dir=tmp_path)
+    run = 1_795_939_200
+    older = run - 3 * 3600
+    valid = run + 4 * 3600
+    pixels = np.zeros((1, 1), dtype=np.uint8)
+    grid._frames.update({(run, 4 * 3600): pixels, (run, 4 * 3600 + 600): pixels,
+                         (older, 7 * 3600): pixels, (older, 8 * 3600): pixels})
+    for lead in (7, 8):
+        grid._amount_path(older, lead * 3600).touch()
+    assert grid.precipitation_hours(valid - 1) == [(older, valid), (older, valid + 3600)]
+    assert grid.sample_precipitation_hour(run, valid + 600, np.array([41.0]), np.array([29.0])) is None
+    await grid.close()
+
+
+def test_precipitation_tile_sampling_interpolates_mm_with_a_native_coverage_mask():
+    from librewxr.sources.regional.europe.nwp.icon_eu.grid import (
+        ICON_EU_LON_MIN, ICON_EU_PIXEL_SIZE, PRECIPITATION_NO_DATA, _sample_precipitation_mm,
+    )
+
+    step = ICON_EU_PIXEL_SIZE
+    lat = ICON_EU_LAT_MAX - step * np.array([0.0, 0.25, 0.5, 0.0, 0.0, -0.25, 1.0])
+    lon = ICON_EU_LON_MIN + step * np.array([0.0, 0.25, 0.5, 0.25, 0.75, 0.5, 1.0])
+    amount = np.array([[0, 400], [200, 600]], dtype=np.uint16)
+    np.testing.assert_allclose(_sample_precipitation_mm(amount, lat, lon),
+                               [0.0, 1.5, 3.0, 1.0, 3.0, np.nan, 6.0])
+
+    amount[0, 1] = PRECIPITATION_NO_DATA
+    np.testing.assert_allclose(_sample_precipitation_mm(amount, lat, lon),
+                               [0.0, 12 / 13, 8 / 3, 0.0, np.nan, np.nan, 6.0])
+    amount[:] = PRECIPITATION_NO_DATA
+    assert np.isnan(_sample_precipitation_mm(amount, lat, lon)).all()
