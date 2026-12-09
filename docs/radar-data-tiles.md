@@ -272,8 +272,12 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
   content, and it only ever records the pipeline's newest frame. A merge
   into the newest frame changes its token, and the next cycle replaces its
   entry (503 in between). Once a newer past frame exists, a frame's entry
-  is final: a merge into it changes only its token, and the entry serves
-  the new token too. Responses are immutable like data tiles.
+  is final for the regions it has: a merge into it changes only its token,
+  and the entry serves the new token too. A merge that brings a region the
+  entry lacks (a late source filled in after an outage) gives the entry
+  that region's flow from the next cycle, under the new version; until
+  then the tiles that region covers answer 503, so no immutable tile keeps
+  it at A = 0. Responses are immutable like data tiles.
 
 ## Cache and errors
 
@@ -284,7 +288,7 @@ neighbouring entries of `frames` (older first); z0–7 like data tiles.
 | Token replaced by newer content, frame left the window, old palette revision | 410 | `no-store` |
 | Token newer than this worker, frame being replaced, no frames loaded, render failure | 503, `Retry-After: 5` where retrying helps | `no-store` |
 | Motion: frames not neighbours, pair older than the ring, motion disabled | 404 | `no-store` |
-| Motion: the pipeline has not recorded this pair's flow yet, or `frame1` is the newest past frame and its entry holds another version of it | 503, `Retry-After: 5` | `no-store` |
+| Motion: the pipeline has not recorded this pair's flow yet, `frame1` is the newest past frame and its entry holds another version of it, or a region merged into `frame1` after its entry has no flow yet | 503, `Retry-After: 5` | `no-store` |
 
 Data tiles carry `X-Frame-Timestamp` like palette tiles.
 

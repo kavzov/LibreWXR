@@ -873,6 +873,47 @@ class TestCarryForwardRefetch:
         assert (await store.get_frame(stale_ts)).regions["TESTREG"][0, 0] == 77
 
     @pytest.mark.asyncio
+    async def test_a_long_archive_region_keeps_refetching_its_copies(
+        self, monkeypatch, small_region,
+    ):
+        """A source with a long archive that publishes late (OPERA: 24 h
+        archive, backup up to ~35 min late) sets ``refetch_window_seconds``:
+        a slot bridged by a copy is re-fetched past the default window
+        until the real product replaces it."""
+        from librewxr.data.regions import REGIONS
+        from librewxr.config import settings
+        region = replace(
+            small_region,
+            refetch_window_seconds=12 * settings.fetch_interval,
+        )
+        monkeypatch.setitem(REGIONS, region.name, region)
+        fetcher, source, store, clock, interval = self._clocked_fetcher(
+            monkeypatch, region, max_frames=8,
+        )
+
+        source.fill_value = 77
+        await fetcher._fetch_all_frames()
+
+        clock["now"] += interval
+        stale_ts = int(clock["now"])
+        source.next_return = None
+        await fetcher._fetch_all_frames()
+
+        leap = RadarFetcher._CARRY_FORWARD_REFETCH_MAX_INTERVALS + 1
+        clock["now"] += leap * interval
+        source.fill_value = 111
+        await fetcher._fetch_all_frames()
+
+        replaced = await store.get_frame(stale_ts)
+        assert replaced.regions["TESTREG"][0, 0] == 111
+        assert replaced.observation_time("TESTREG") == stale_ts
+        # Real data: the next cycle fetches only its new slot.
+        clock["now"] += interval
+        n_before = len(source.live_calls)
+        await fetcher._fetch_all_frames()
+        assert source.live_calls[n_before:] == [("TESTREG", 0)]
+
+    @pytest.mark.asyncio
     async def test_failed_refetch_leaves_frame_untouched_and_retries(
         self, monkeypatch, small_region,
     ):

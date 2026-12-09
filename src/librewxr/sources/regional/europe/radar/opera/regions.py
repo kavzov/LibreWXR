@@ -25,6 +25,10 @@ OPERA = RegionDef(
     laea_x0=1950000.0, laea_y0=-2100000.0,
     grid_x_min=0.0, grid_y_max=0.0, grid_scale=1000.0,
     grid_width=3800, grid_height=4400,
+    # The ORD buckets keep 24 h; the backup endpoint (the only one serving
+    # in December 2026) has published products up to 35 min late.  A slot
+    # that got the previous product waits an hour for its own.
+    refetch_window_seconds=3600,
 )
 
 REGIONS: list[RegionDef] = [OPERA]
