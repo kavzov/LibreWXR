@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from librewxr.api import routes
-from librewxr.colors.schemes import get_lut
+from librewxr.colors.schemes import SCHEME_NAMES, get_lut
 from librewxr.data.nowcast import NowcastFrame, NowcastStore
 from librewxr.data.store import FrameStore, RadarFrame
 from librewxr.tiles.cache import TileCache
@@ -480,5 +480,5 @@ def test_palette_errors(radar_api):
     other = "0" * 8 if revision != "0" * 8 else "1" * 8
     _assert_error(client.get(f"/v2/radar/data/v1/palette/{other}/8.png"), 410)
     _assert_error(client.get(f"/v2/radar/data/v1/palette/latest/8.png"), 404)
-    _assert_error(client.get(f"/v2/radar/data/v1/palette/{revision}/15.png"), 404)
+    _assert_error(client.get(f"/v2/radar/data/v1/palette/{revision}/{max(SCHEME_NAMES) + 1}.png"), 404)
     _assert_error(client.get(f"/v2/radar/data/v1/palette/{revision}/x.png"), 404)
