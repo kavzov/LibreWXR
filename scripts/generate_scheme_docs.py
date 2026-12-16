@@ -69,6 +69,8 @@ DESCRIPTIONS = {
     12: "Stepped 5-dBZ palette designed by ABC 33/40 Chief Meteorologist James Aydelott, published via Ben Mitchell's WxTools (WxTools.org). Green ramp for light precip (10–30 dBZ) stepping through yellow / orange / red for moderate-to-heavy, into a pink / magenta convective band at 55+ dBZ. Snow variant reuses the Universal Blue gradient. Also used by RadarScope, Supercell Wx, and others",
     13: "MetService New Zealand-inspired palette (dark-basemap variant), contributed by ashuttl via GitHub discussion #4",
     14: "Radar palette inspired by the iOS Windy app, contributed by Gerrit Grunwald (Photo-Planner); gray for light precipitation deepening through blue / teal / green / yellow / orange into deep purple for extreme reflectivity",
+    15: "Stepped 10-dBZ palette for light basemaps: blue-grey rain in five steps (10/20/30/40/50 dBZ, the two heaviest turning blue-crimson) and blue snow in three steps (10/20/30 dBZ); opaque, so the client sets the layer opacity",
+    16: "Dark-basemap twin of Steps Grey (Light): the same steps, with the rain and snow scales running from dark (weak) to light (strong)",
     255: "Grayscale proportional to dBZ — useful for custom client-side coloring",
 }
 

@@ -57,7 +57,7 @@ Higher tiers still offer the full functionality but require a paid subscription.
 LibreWXR provides everything the pre-restriction Rain Viewer API offered, self-hosted with no usage limits:
 
 - All zoom levels up to 12
-- All 15 color schemes + raw grayscale
+- All 17 color schemes + raw grayscale
 - 256px and 512px tiles
 - PNG and WebP formats
 - Nowcast/forecast frames (up to 60 minutes)

@@ -23,6 +23,8 @@ SCHEME_NAMES = {
     12: "33/40 Max Storm",
     13: "MetService NZ (Dark)",
     14: "Windy",
+    15: "Steps Grey (Light)",
+    16: "Steps Grey (Dark)",
 }
 
 # Rain LUTs: scheme_id -> (256, 4) uint8 array mapping pixel value -> RGBA

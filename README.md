@@ -54,7 +54,7 @@ Beyond compatibility, the goal is a far more customizable API backend for self-h
 ## Features
 
 - **Rain Viewer v2 API compatible** — drop-in replacement, no client changes needed
-- **All 15 color schemes** — Black & White, Rainviewer Original, Universal Blue, Titan, The Weather Channel (TWC), Meteored, NEXRAD Level III, Rainbow @ Selex SI, Dark Sky, Datameteo Valerio, Viper HD, MRMS CREF, 33/40 Max Storm, MetService NZ (Dark), Windy, plus raw grayscale
+- **All 17 color schemes** — Black & White, Rainviewer Original, Universal Blue, Titan, The Weather Channel (TWC), Meteored, NEXRAD Level III, Rainbow @ Selex SI, Dark Sky, Datameteo Valerio, Viper HD, MRMS CREF, 33/40 Max Storm, MetService NZ (Dark), Windy, Steps Grey (Light), Steps Grey (Dark), plus raw grayscale
 - **Tile sizes** — 256px and 512px
 - **Image formats** — PNG and WebP (with configurable lossy/lossless quality)
 - **Smoothing** — zoom-adaptive Gaussian blur with seamless tile boundaries
@@ -485,6 +485,8 @@ without colour-space conversion.
 | 12 | 33/40 Max Storm |
 | 13 | MetService NZ (Dark) |
 | 14 | Windy |
+| 15 | Steps Grey (Light) |
+| 16 | Steps Grey (Dark) |
 | 255 | Raw (grayscale) |
 <!-- END GENERATED: color-scheme-table -->
 
@@ -877,7 +879,7 @@ The `examples/` directory contains three self-contained HTML files showcasing th
 - **Source selector** — switch between local (`localhost:8080`) and the public instance (`api.librewxr.net`) with auto-detection
 - **Layer modes** — Radar, Satellite, or Radar + Satellite (satellite as background under radar)
 - **Light/dark theme** — toggles both the base map and UI styling
-- **Color scheme selector** — 15 color schemes plus a raw grayscale (255) option
+- **Color scheme selector** — 17 color schemes plus a raw grayscale (255) option
 - **Weather-alerts overlay** — severity-styled WMO alert polygons
 - **Options panel** — collapsible controls for smoothing, snow mask, PNG/WebP output format, and 256/512px tile size with HiDPI auto-detection
 - **Motion arrows** — off, light, or dark

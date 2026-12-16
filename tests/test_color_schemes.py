@@ -42,6 +42,61 @@ class TestGetLut:
         np.testing.assert_array_equal(lut, expected)
 
 
+
+def _code(dbz: float) -> int:
+    """N0Q pixel value of a reflectivity: dBZ = code * 0.5 - 32."""
+    return int((dbz + 32) * 2)
+
+
+def _hex(lut: np.ndarray, dbz: float) -> str:
+    return "#" + bytes(lut[_code(dbz)]).hex()
+
+
+class TestSteppedGreySchemes:
+    """Schemes 15/16: the site's stepped rain/snow colours for light/dark maps."""
+
+    RAIN = {
+        15: ["#b4bdcaff", "#949fb2ff", "#74809aff", "#80608eff", "#a3406fff"],
+        16: ["#6a7d9cff", "#8b9cb6ff", "#adbad0ff", "#c48bb3ff", "#e893bdff"],
+    }
+    SNOW = {
+        15: ["#d6e2fbff", "#a7bdf2ff", "#6f8fe3ff"],
+        16: ["#3f5ea3ff", "#5f84d6ff", "#9dbaf5ff"],
+    }
+
+    def test_names(self):
+        assert SCHEME_NAMES[15] == "Steps Grey (Light)"
+        assert SCHEME_NAMES[16] == "Steps Grey (Dark)"
+
+    @pytest.mark.parametrize("scheme", [15, 16])
+    def test_rain_steps_start_every_10_dbz(self, scheme):
+        lut = get_lut(scheme)
+        for index, color in enumerate(self.RAIN[scheme]):
+            start = 10 + 10 * index
+            assert _hex(lut, start) == color
+            assert _hex(lut, start + 9.5) == color
+            if index:
+                assert _hex(lut, start - 0.5) == self.RAIN[scheme][index - 1]
+        assert _hex(lut, 95.5) == self.RAIN[scheme][-1]
+
+    @pytest.mark.parametrize("scheme", [15, 16])
+    def test_snow_has_three_steps_of_its_own(self, scheme):
+        lut = get_lut(scheme, snow=True)
+        for index, color in enumerate(self.SNOW[scheme]):
+            assert _hex(lut, 10 + 10 * index) == color
+        assert _hex(lut, 95.5) == self.SNOW[scheme][-1]
+        rain = {bytes(get_lut(scheme)[code]) for code in range(_code(10), 256)}
+        snow = {bytes(lut[code]) for code in range(_code(10), 256)}
+        assert not rain & snow
+
+    @pytest.mark.parametrize("scheme", [15, 16])
+    @pytest.mark.parametrize("snow", [False, True])
+    def test_below_10_dbz_is_transparent_and_echoes_are_opaque(self, scheme, snow):
+        lut = get_lut(scheme, snow=snow)
+        assert not lut[: _code(10), 3].any()
+        assert (lut[_code(10):, 3] == 255).all()
+
+
 class TestColorize:
     def test_basic_colorize(self):
         values = np.array([[0, 128, 255]], dtype=np.uint8)

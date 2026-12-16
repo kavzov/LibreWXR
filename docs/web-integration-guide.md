@@ -143,7 +143,7 @@ This is the starting point for any integration. It returns metadata about all av
 }
 ```
 
-(The real response lists all 15 color schemes in `colorSchemes` — the example above is abbreviated.)
+(The real response lists all 17 color schemes in `colorSchemes` — the example above is abbreviated.)
 
 **Fields:**
 
@@ -1248,7 +1248,7 @@ choose the nearest available timestamp if the valid-time window moves.
 
 ### Color Schemes
 
-LibreWXR supports the 9 original Rain Viewer color schemes, a contributed scheme from the Datameteo Educational team, the high-resolution Viper HD palette by Ben Mitchell, the MRMS CREF operational palette used by NOAA/NSSL's MRMS Product Viewer, the 33/40 Max Storm stepped palette from ABC 33/40's Chief Meteorologist James Aydelott via Ben Mitchell's WxTools, the MetService NZ (Dark) scheme, a Windy-inspired radar palette contributed by Gerrit Grunwald, and a raw grayscale mode:
+LibreWXR supports the 9 original Rain Viewer color schemes, a contributed scheme from the Datameteo Educational team, the high-resolution Viper HD palette by Ben Mitchell, the MRMS CREF operational palette used by NOAA/NSSL's MRMS Product Viewer, the 33/40 Max Storm stepped palette from ABC 33/40's Chief Meteorologist James Aydelott via Ben Mitchell's WxTools, the MetService NZ (Dark) scheme, a Windy-inspired radar palette contributed by Gerrit Grunwald, two stepped grey palettes for light and dark basemaps, and a raw grayscale mode:
 
 <!-- BEGIN GENERATED: color-scheme-table-descriptions -->
 | ID | Name | Description |
@@ -1268,6 +1268,8 @@ LibreWXR supports the 9 original Rain Viewer color schemes, a contributed scheme
 | 12 | 33/40 Max Storm | Stepped 5-dBZ palette designed by ABC 33/40 Chief Meteorologist James Aydelott, published via Ben Mitchell's WxTools (WxTools.org). Green ramp for light precip (10–30 dBZ) stepping through yellow / orange / red for moderate-to-heavy, into a pink / magenta convective band at 55+ dBZ. Snow variant reuses the Universal Blue gradient. Also used by RadarScope, Supercell Wx, and others |
 | 13 | MetService NZ (Dark) | MetService New Zealand-inspired palette (dark-basemap variant), contributed by ashuttl via GitHub discussion #4 |
 | 14 | Windy | Radar palette inspired by the iOS Windy app, contributed by Gerrit Grunwald (Photo-Planner); gray for light precipitation deepening through blue / teal / green / yellow / orange into deep purple for extreme reflectivity |
+| 15 | Steps Grey (Light) | Stepped 10-dBZ palette for light basemaps: blue-grey rain in five steps (10/20/30/40/50 dBZ, the two heaviest turning blue-crimson) and blue snow in three steps (10/20/30 dBZ); opaque, so the client sets the layer opacity |
+| 16 | Steps Grey (Dark) | Dark-basemap twin of Steps Grey (Light): the same steps, with the rain and snow scales running from dark (weak) to light (strong) |
 | 255 | Raw | Grayscale proportional to dBZ — useful for custom client-side coloring |
 <!-- END GENERATED: color-scheme-table-descriptions -->
 
@@ -1412,7 +1414,7 @@ The two map examples include:
 - **Source selector** — switch between your local server and the public instance (`api.librewxr.net`) without editing code. Auto-detects the best default based on how the file is opened.
 - **Layer modes** — Radar, Satellite, or Radar + Satellite (satellite as a cloud background under animated radar)
 - **Light/dark theme** — toggles both the base map style and UI colors
-- **Color scheme selector** — 15 color schemes plus a raw grayscale (255) option
+- **Color scheme selector** — 17 color schemes plus a raw grayscale (255) option
 - **Motion arrows and nowcast** — with full animation support
 - **Draggable scrubber** — timeline with past/nowcast visual distinction and tick labels
 - **Weather-alerts overlay** — severity-styled WMO alert polygons (toggleable)

@@ -947,6 +947,7 @@ def psutil_rss_mb() -> float:
 
 
 def test_icon_eu_tiles_render_the_exact_advertised_hour(monkeypatch, tmp_path):
+    from librewxr.colors.schemes import SCHEME_NAMES
     from io import BytesIO
     from PIL import Image
     from librewxr.sources.regional.europe.nwp.icon_eu.grid import (
@@ -981,6 +982,12 @@ def test_icon_eu_tiles_render_the_exact_advertised_hour(monkeypatch, tmp_path):
     assert client.get(path, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
     assert client.get(path.replace(str(valid), str(valid + 600))).status_code == 404
     assert client.get(path.replace("/148/", "/256/")).status_code == 400
+    # Every radar colour scheme, the stepped grey ones included; no other ID.
+    for scheme in (15, 16):
+        stepped = client.get(path.replace("/8.png", f"/{scheme}.png"))
+        assert stepped.status_code == 200
+        assert stepped.content != response.content
+    assert client.get(path.replace("/8.png", f"/{max(SCHEME_NAMES) + 1}.png")).status_code == 422
     point = client.get(f"{base}/point.json?lat=41.0138&lon=28.9497")
     assert point.json() == {"run": run, "hours": [
         {"valid": valid, "amount_mm": 0.23}, {"valid": valid + 3600, "amount_mm": 0.23},

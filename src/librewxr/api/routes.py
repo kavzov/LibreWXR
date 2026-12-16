@@ -2736,7 +2736,7 @@ async def icon_eu_precipitation_tile(
     z: int = Path(ge=0, le=10),
     x: int = Path(ge=0),
     y: int = Path(ge=0),
-    color: int = Path(ge=0, le=14),
+    color: int = Path(ge=0, le=max(SCHEME_NAMES)),
 ) -> Response:
     if size not in _WEATHER_TILE_SIZES or x >= 2 ** z or y >= 2 ** z:
         raise HTTPException(status_code=400, detail="Invalid ICON-EU tile coordinates")
