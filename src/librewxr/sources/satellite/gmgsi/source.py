@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import struct
 import tempfile
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
@@ -689,6 +691,30 @@ class GMGSILWSource(GMGSISource):
     s3_product_path: ClassVar[str] = "GMGSI_LW"
     friendly_name: ClassVar[str] = "GMGSI LW"
     s3_filename_prefix: ClassVar[str] = "GLOBCOMPLIR"
+
+    def exact_tile(self, timestamp: int, z: int, x: int, y: int) -> bytes | None:
+        """Pin the exact grid during a snapshot swap. Preserve zero as missing."""
+        grid = self._frames.get(timestamp)
+        if grid is None:
+            return None
+
+        # Invert Web Mercator at pixel centers. Build only two 1D index vectors.
+        # One extra pixel per edge keeps bilinear filtering continuous.
+        delta = (np.arange(-1, 513, dtype=np.float64) + 0.5) / 512
+        lon = ((x + delta) / 2**z - 0.5) * 360
+        mercator = (0.5 - (y + delta) / 2**z) * (2 * np.pi)
+        cols = (lon - LON_MIN) * ((GRID_WIDTH - 1) / (LON_MAX - LON_MIN))
+        rows = (_Y_MAX - mercator) / _Y_STEP
+        tile = grid[np.ix_(
+            np.rint(rows).astype(np.int32).clip(0, GRID_HEIGHT - 1),
+            np.rint(cols).astype(np.int32).clip(0, GRID_WIDTH - 1),
+        )]
+        tile[(rows < 0) | (rows > GRID_HEIGHT - 1), :] = 0
+        tile[:, (cols < 0) | (cols > GRID_WIDTH - 1)] = 0
+        # Store horizontal differences modulo 256. Restart each row.
+        tile[:, 1:] -= tile[:, :-1]
+        header = struct.pack(">4sIBBBB", b"LW01", timestamp, z, x, y, 0)
+        return header + zlib.compress(tile.tobytes(), level=1)
 
 
 class GMGSIVISSource(GMGSISource):

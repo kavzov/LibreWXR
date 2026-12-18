@@ -162,6 +162,7 @@ class RadarData(BaseModel):
 
 class SatelliteData(BaseModel):
     infrared: list[RadarTimestamp]
+    lw_exact: str | None = None
 
 
 class WeatherMapsResponse(BaseModel):

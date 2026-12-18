@@ -2223,7 +2223,7 @@ async def weather_maps() -> WeatherMapsResponse:
             data=await _radar_data_tiles(),
             colorSchemes=color_schemes,
         ),
-        satellite=SatelliteData(infrared=infrared),
+        satellite=SatelliteData(infrared=infrared, lw_exact="LW01" if infrared else None),
     )
 
 
@@ -3405,6 +3405,25 @@ async def coverage_tile(
         etag=etag,
         content_type="image/png",
         max_age=300,
+    )
+
+
+@router.get("/v2/satellite-lw/{timestamp}/512/{z}/{x}/{y}.deflate")
+async def satellite_lw_tile(
+    timestamp: int, z: int = Path(ge=0, le=3), x: int = Path(ge=0), y: int = Path(ge=0),
+) -> Response:
+    """Return one nominal GMGSI LW hour. Never use VIS or a nearby hour."""
+    if not 0 < timestamp <= 0xFFFFFFFF or timestamp % 3600 or max(x, y) >= 2**z:
+        raise HTTPException(status_code=400, detail="Invalid GMGSI hour or tile")
+    lw = satellite_grids.get("gmgsi_lw_grid") if satellite_grids else None
+    if lw is None:
+        raise HTTPException(status_code=503, detail="GMGSI LW unavailable")
+    body = await asyncio.to_thread(lw.exact_tile, timestamp, z, x, y)
+    if body is None:
+        raise HTTPException(status_code=410, detail="Missing GMGSI LW hour")
+    return Response(
+        content=body, media_type="application/octet-stream",
+        headers={"Cache-Control": "private, max-age=300"},
     )
 
 
