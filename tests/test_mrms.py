@@ -5,17 +5,20 @@ import io
 import struct
 import tempfile
 import time
+from collections import OrderedDict
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 import xarray as xr
 
 pytestmark = pytest.mark.sources
 
-from librewxr.data.regions import REGIONS, resolve_regions
+from librewxr.data.regions import REGIONS, RegionDef, resolve_regions
 from librewxr.sources._helpers import _dbz_float_to_uint8
 from librewxr.sources.regional.north_america.usa.radar.mrms import (
+    source as mrms,
     MRMS_EXTENTS,
     MRMSSource,
     _parse_mrms_grib2,
@@ -145,6 +148,73 @@ class TestMRMSResampling:
         result = _resample_mrms_to_region(ds, cacomp)
         assert result is not None
         assert result.shape == (cacomp.height, cacomp.width)
+
+
+def test_striped_matches_full_maps_and_preserves_inputs():
+    # Hit two seams, a one-row tail, fractional coordinates and a 50% mask.
+    height = 2 * mrms._STRIP_ROWS + 1
+    rows = np.linspace(0, 4, height)
+    cols = np.array([0, 0.499, 0.5, 0.53125, 1, 2, 2.98, 3])
+    data = np.tile(np.array([30.5, 0, 3.499, 3.5], np.float32), (5, 1))
+    data[:, 2] += np.arange(5)
+    mask = (data == 0).astype(np.float32)
+    maps = mrms._build_resample_maps(rows, cols, *data.shape)
+    x, y = np.meshgrid(cols.astype(np.float32), rows.astype(np.float32))
+    values = cv2.remap(data, x, y, cv2.INTER_LINEAR)
+    missing = cv2.remap(mask, x, y, cv2.INTER_LINEAR)
+    expected = _dbz_float_to_uint8(np.where(missing > 0.5, -33.0, values))
+    assert expected[0, 2] != 0 and expected[0, 3] == 0
+    for arr in (data, mask, maps.map_x, maps.map_y):
+        arr.flags.writeable = False
+    result = mrms._remap_and_encode_striped(data, mask, maps)
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_padding_continues_north_west_then_repeats_south_east():
+    data = np.array([[10, 12], [13, 19]], dtype=np.float32)
+    data.flags.writeable = False
+    padded = mrms._pad_continuation(data, 2, 1, 1, 1)
+    np.testing.assert_array_equal(padded, [
+        [10, 4, -2, -2],
+        [9, 7, 5, 5],
+        [8, 10, 12, 12],
+        [7, 13, 19, 19],
+        [7, 13, 19, 19],
+    ])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_shared_dataset_cold_and_warm(monkeypatch, dtype):
+    monkeypatch.setattr(mrms, "_MAP_CACHE", OrderedDict())
+    ds = TestMRMSResampling()._make_dataset(nlat=40, nlon=80).astype(dtype)
+    data = ds.unknown.values
+    data[20:23, 30:35] = -900.00001
+    data[20:23, 35:40] = 30.0
+    original = data.copy()
+    data.flags.writeable = False
+    region = RegionDef("SMALL", -110, -80, 23, 53, 0.1, "US")
+    cold = _resample_mrms_to_region(ds, region)
+    assert cold.max() >= 124 and cold.min() == 0
+    # In float32, -900.00001 rounds to -900 and is not missing. At
+    # longitude -99.4 the sample spans columns 34 and 35. Using a mask
+    # computed in float64 would replace column 34 with clear sky.
+    assert cold[165, 106] == 0
+    (entry,) = mrms._MAP_CACHE.values()
+    assert entry.map_x.shape == (region.width,)
+    assert entry.map_y.shape == (region.height,)
+    assert entry.map_x.dtype == entry.map_y.dtype == np.float32
+    warm = _resample_mrms_to_region(ds, region)
+    assert next(iter(mrms._MAP_CACHE.values())) is entry
+    np.testing.assert_array_equal(warm, cold)
+    np.testing.assert_array_equal(data, original)
+
+
+def test_empty_target_returns_empty_grid():
+    ds = TestMRMSResampling()._make_dataset()
+    region = RegionDef("EMPTY", -110, -110, 30, 40, 1, "US")
+    result = _resample_mrms_to_region(ds, region)
+    assert result.shape == (10, 0) and result.dtype == np.uint8
 
 
 class TestMRMSUrl:

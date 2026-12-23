@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Joshua Kimsey
 import io
+from datetime import datetime
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -10,6 +12,7 @@ pytestmark = pytest.mark.sources
 
 from librewxr.data.regions import REGIONS, resolve_regions
 from librewxr.sources.regional.north_america.canada.radar.msc_canada import (
+    source as msc,
     _MSC_CANADA_PALETTE,
     _decode_msc_canada_png,
     _mmhr_to_dbz,
@@ -152,6 +155,35 @@ class TestPaletteDecoder:
         png = self._make_png([(r, g, b, 255)])
         out = _decode_msc_canada_png(png)
         assert out[0, 0] == pytest.approx(187, abs=2)
+
+    def test_chunk_edges_alpha_threshold_and_first_tie(self, monkeypatch):
+        monkeypatch.setattr(msc, "_MSC_CANADA_DECODE_CHUNK_PIXELS", 3)
+        monkeypatch.setattr(msc, "_MSC_CANADA_PALETTE", (
+            (10, 20, 30, 1.0), (14, 20, 30, 10.0),
+        ))
+        transparent = (10, 20, 30, 0)
+        pixels = [
+            transparent, transparent, transparent,
+            (12, 20, 30, 1), (10, 28, 30, 128), (14, 20, 30, 255),
+            (10, 28, 31, 255), transparent, (14, 20, 30, 2),
+            (255, 255, 255, 255),
+        ]
+        # 1 and 10 mm/h encode to 110 and 142. Squared distances 64
+        # and 65 straddle the inclusive limit. A tie uses the first anchor.
+        result = _decode_msc_canada_png(self._make_png(pixels))
+        assert result.dtype == np.uint8
+        np.testing.assert_array_equal(result, [[0, 0, 0, 110, 110, 142, 0, 0, 142, 0]])
+
+    async def test_unavailable_slot_then_transparent_png_stops_fallback(self, monkeypatch):
+        source = msc.MSCCanadaSource()
+        png = self._make_png([(152, 203, 254, 0)])
+        get = AsyncMock(side_effect=[None, msc.httpx.Response(200, content=png)])
+        monkeypatch.setattr(msc, "retry_get", get)
+        monkeypatch.setattr(source, "_get_client", AsyncMock())
+        result = await source.fetch_archive_frame(REGIONS["CACOMP"], datetime(2026, 1, 1))
+        np.testing.assert_array_equal(result, [[0]])
+        assert get.await_count == 2
+        assert "2025-12-31T23:54:00Z" in get.await_args.args[1]
 
     def test_bad_png_returns_none(self):
         out = _decode_msc_canada_png(b"not a png")
