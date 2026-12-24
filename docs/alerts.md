@@ -262,15 +262,15 @@ and HTTP 503 when it cannot:
   "uptime_seconds": 86400,
   "alerts": {
     "enabled": true,
-    "count": 2284,
+    "count": 2432,
     "last_updated": 1785130265,
     "ingest_ok": true,
     "available": true,
     "stale": false,
     "age_seconds": 41.5,
     "written_at": 1785130266,
-    "vertices": 1100000,
-    "file_bytes": 14000000,
+    "vertices": 1113023,
+    "file_bytes": 15425536,
     "max_age_seconds": 0
   }
 }
@@ -312,6 +312,78 @@ the alerts:
   (`/mcp` and stdio). The alerts reader has no MCP endpoint.
 - If the artifact is also disabled, the alerts are published nowhere. The
   pipeline logs a warning at startup.
+
+### Cost
+
+Measured on 2,300 to 2,430 alerts with `LIBREWXR_ALERTS_SIMPLIFY_METERS=100`
+(about 1.1 million vertices):
+
+- The artifact is 15 MB. The pipeline writes it in about 0.3 seconds.
+- A render worker with alerts held 506 MiB of anonymous memory after seven
+  alert cycles. A worker with `LIBREWXR_ALERTS_WORKER_ENABLED=false` held
+  163 MiB.
+- The reader holds 47 to 67 MiB while it gets point queries only. A query
+  for a point in an alert has a median of 3 ms and a 95th percentile of 70
+  to 80 ms. A query for a point with no alert takes 1 to 2 ms.
+- The query for all alerts costs about 3.7 seconds of CPU, as on a render
+  worker. The reader then holds 150 to 230 MiB, with a peak of 294 MiB.
+
+### Compose service and reverse proxy
+
+The reader is one more service on the image of the pipeline. An example for
+the renderer pool of `docker-compose.pool.yml`:
+
+```yaml
+services:
+  alerts-reader:
+    build: .
+    command: ["python", "-m", "librewxr.alerts_reader"]
+    env_file:
+      - .env
+    environment:
+      LIBREWXR_CACHE_DIR: /data/cache
+    volumes:
+      - librewxr-cache:/data/cache:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+```
+
+In `deploy/renderer-pool.nginx.conf`, send `/v2/alerts` to the reader. With
+the fallback below, a request goes to the renderers when the reader is down
+or has no artifact. While the render workers still load the alerts, the
+fallback gives a full answer. After that, it gives the `503` of the workers.
+
+```nginx
+upstream alerts_reader {
+  zone alerts_reader 64k;
+  server alerts-reader:8080 resolve max_fails=0;
+  keepalive 8;
+}
+
+server {
+  location = /v2/alerts {
+    proxy_pass http://alerts_reader;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_connect_timeout 2s;
+    proxy_read_timeout 45s;
+    proxy_intercept_errors on;
+    error_page 502 503 504 = @alerts_from_renderers;
+  }
+
+  location @alerts_from_renderers {
+    proxy_pass http://renderers;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+  }
+}
+```
 
 ### Order of the change
 
