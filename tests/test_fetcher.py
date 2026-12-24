@@ -1094,3 +1094,29 @@ class TestSatelliteBackgroundFetch:
         with caplog.at_level("WARNING"):
             await fetcher._fetch_satellite_background(_StubSatelliteContribution(boom))
         assert any("fetch failed" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("route", ["msc", "fallback", "blend", "mrms"])
+async def test_cacomp_msc_uses_frame_time_even_on_delayed_live_fetch(route, monkeypatch):
+    region = RegionDef("CACOMP", -120, -110, 50, 60, 1, "CANADA")
+    store = FrameStore(max_frames=2)
+    fetcher, primary = _build_fetcher(store, TileCache(max_mb=1), None, region)
+    monkeypatch.setattr(settings, "despeckle_min_neighbors", 0)
+    ts = int(datetime(2026, 12, 24, 18, 40, tzinfo=timezone.utc).timestamp())
+    if route in ("blend", "fallback"):
+        fetcher._ca_source = "mrms_with_msc_blend"
+        fetcher._cacomp_msc_source = _FakeSource(80)
+        if route == "fallback":
+            primary.next_return = None
+    else:
+        fetcher._ca_source = route
+    await fetcher._fetch_timestamps([(ts, "live", 5)])
+    frame = (await store.get_frame(ts)).regions["CACOMP"]
+    if route == "msc":
+        assert primary.archive_calls == [("CACOMP", ts)]
+    else:
+        assert primary.live_calls == [("CACOMP", 5)]
+    if route in ("blend", "fallback"):
+        assert fetcher._cacomp_msc_source.archive_calls == [("CACOMP", ts)]
+        assert (frame[:5] == 80).all()
+        assert (frame[5:] == (50 if route == "blend" else 80)).all()

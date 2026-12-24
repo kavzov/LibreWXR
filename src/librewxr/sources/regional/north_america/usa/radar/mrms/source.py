@@ -44,7 +44,7 @@ from librewxr.data.retry import retry_get
 # Phase 3/4 of the refactor relocates it.
 from librewxr.sources._helpers import _dbz_float_to_uint8
 
-from .products import MRMS_PRODUCTS
+from .products import MRMS_EXTENTS, MRMS_PRODUCTS
 
 logger = logging.getLogger(__name__)
 
@@ -98,10 +98,10 @@ class _ResampleMaps(NamedTuple):
     pad_right: int
 
 
-# keyed by ((cropped_src_rows, cropped_src_cols), region.name).  Shared across
-# all MRMSSource instances (all products) and guarded by a lock because the
-# resample can run concurrently in worker threads (asyncio.to_thread).
-_MAP_CACHE: OrderedDict[tuple[tuple[int, int], str], _ResampleMaps] = OrderedDict()
+# The Canadian overlap can change even when the input shape stays the same.
+# Each uniform axis needs its source length, target length and endpoints.
+_AxisKey = tuple[int, int, float, float]
+_MAP_CACHE: OrderedDict[tuple[str, _AxisKey, _AxisKey], _ResampleMaps] = OrderedDict()
 _MAP_CACHE_LOCK = threading.Lock()
 
 
@@ -647,7 +647,11 @@ def _get_resample_maps(
     region: RegionDef,
 ) -> _ResampleMaps:
     """Return (building if needed) the cached coordinate axes for this pair."""
-    key = ((src_rows, src_cols), region.name)
+    key = (
+        region.name,
+        (src_rows, len(rows_f), float(rows_f[0]), float(rows_f[-1])),
+        (src_cols, len(cols_f), float(cols_f[0]), float(cols_f[-1])),
+    )
     with _MAP_CACHE_LOCK:
         entry = _MAP_CACHE.get(key)
         if entry is not None:
@@ -733,6 +737,14 @@ def _resample_mrms_to_region(
     if lons.max() > 180:
         lons = np.where(lons > 180, lons - 360, lons).astype(lons.dtype)
 
+    # CACOMP uses CONUS. Never extrapolate it into the Canadian Arctic,
+    # even when MSC is missing or disabled. Use the original GRIB bounds
+    # here, before the interpolation crop removes edge samples.
+    if region.name == "CACOMP":
+        south, north, west, east = MRMS_EXTENTS["CACOMP"]
+        south, north = max(south, lats[-1]), min(north, lats[0])
+        west, east = max(west, lons[0]), min(east, lons[-1])
+
     # Slice to region bbox with extra-cell padding (bilinear needs a
     # neighbour on either side of the target span)
     pad = 2
@@ -749,6 +761,9 @@ def _resample_mrms_to_region(
     data = data[north_idx:south_idx, west_idx:east_idx]
     lats = lats[north_idx:south_idx]
     lons = lons[west_idx:east_idx]
+
+    if region.name == "CACOMP" and (len(lats) < 2 or len(lons) < 2):
+        return np.zeros((region.height, region.width), dtype=np.uint8)
 
     # Track MRMS no-data (-999) explicitly: substitute 0 dBZ for the
     # bilinear math (so adjacent valid pixels don't get pulled toward
@@ -776,6 +791,19 @@ def _resample_mrms_to_region(
     south_center = region.south + target_ps_y / 2
     target_lats = np.linspace(north_center, south_center, region.height)
     target_lons = np.arange(region.west, region.east, target_ps)
+
+    if region.name == "CACOMP":
+        # Restrict the axes before building maps. Keep the original
+        # coordinates inside the overlap and encode no data elsewhere.
+        rows = slice(
+            np.searchsorted(-target_lats, -north),
+            np.searchsorted(-target_lats, -south, side="right"),
+        )
+        cols = slice(
+            np.searchsorted(target_lons, west),
+            np.searchsorted(target_lons, east, side="right"),
+        )
+        target_lats, target_lons = target_lats[rows], target_lons[cols]
 
     if len(target_lats) == 0 or len(target_lons) == 0:
         logger.warning("MRMS resample: empty target grid for %s", region.name)
@@ -805,7 +833,12 @@ def _resample_mrms_to_region(
     )
     del nodata_mask
 
-    return _remap_and_encode_striped(padded, padded_mask, maps)
+    encoded = _remap_and_encode_striped(padded, padded_mask, maps)
+    if region.name == "CACOMP":
+        result = np.zeros((region.height, region.width), dtype=np.uint8)
+        result[rows, cols] = encoded
+        return result
+    return encoded
 
 
 def _remap_and_encode_striped(

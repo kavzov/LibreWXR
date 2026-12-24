@@ -862,8 +862,16 @@ class RadarFetcher:
                 if region.name in have and region.name not in carried:
                     continue
                 source = self._sources[region.name]
-                tasks.append(_bounded_fetch(sem, source, region, source_arg))
-                task_meta.append((ts, region, source_type, source_arg))
+                primary_arg = secondary_arg = source_arg
+                if region.name == "CACOMP":
+                    # Request MSC for the frame's UTC slot. Recomputing it
+                    # from minutes_ago after MRMS finishes can cross a
+                    # six-minute boundary. Keep MRMS live lookup unchanged.
+                    secondary_arg = datetime.fromtimestamp(ts, timezone.utc)
+                    if self._ca_source == "msc":
+                        primary_arg = secondary_arg
+                tasks.append(_bounded_fetch(sem, source, region, primary_arg))
+                task_meta.append((ts, region, source_type, secondary_arg))
 
         radar_start = time.monotonic()
         results = await asyncio.gather(*tasks, return_exceptions=True)

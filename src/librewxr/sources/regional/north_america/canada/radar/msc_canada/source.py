@@ -257,7 +257,11 @@ class MSCCanadaSource:
                     time_iso,
                 )
                 return None
-            return _decode_msc_canada_png(resp.content)
+            frame = _decode_msc_canada_png(resp.content)
+            if frame is not None and frame.shape != (region.height, region.width):
+                logger.warning("Unexpected MSC Canada grid %s (time=%s)", frame.shape, time_iso)
+                return None
+            return frame
         except Exception:
             logger.exception("Error fetching MSC Canada WMS")
             return None
@@ -271,6 +275,12 @@ class MSCCanadaSource:
         not yet published.  If the requested TIME returns an XML exception,
         step backwards in 6-minute increments up to ``_MAX_TIME_RETRIES``.
         """
+        # GeoMet advertises PT6M with nearestValue=0. Subtracting six
+        # minutes from an unaligned time would miss every retry as well.
+        seconds = int(target_dt.timestamp())
+        target_dt = datetime.fromtimestamp(
+            seconds - seconds % self._CADENCE_SEC, tz=timezone.utc,
+        )
         for attempt in range(self._MAX_TIME_RETRIES + 1):
             ts_iso = target_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             result = await self._fetch(region, ts_iso)

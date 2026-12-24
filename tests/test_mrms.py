@@ -385,3 +385,41 @@ class TestMRMSDirCache:
         url = await src._find_nearest_url(datetime(2026, 4, 28, 6, 10, 0, tzinfo=timezone.utc))
         assert url is not None
         assert "060200" in url
+
+
+@pytest.mark.parametrize("longitude_offset", [0, 360])
+def test_cacomp_mrms_excludes_all_four_edges(monkeypatch, longitude_offset):
+    monkeypatch.setattr(mrms, "_MAP_CACHE", OrderedDict())
+    region = RegionDef("CACOMP", -141, -52, 18, 84, 1, "CANADA")
+    ds = TestMRMSResampling()._make_dataset(nlat=120, nlon=240, fill_value=30, dbz_value=30)
+    ds = ds.assign_coords(longitude=ds.longitude + longitude_offset)
+    # MRMS samples latitude at pixel centres and longitude at the west edge.
+    expected = np.zeros((66, 89), dtype=np.uint8)
+    expected[29:64, 12:81] = 124
+    for _ in range(2):
+        result = _resample_mrms_to_region(ds, region)
+        np.testing.assert_array_equal(result, expected)
+    (maps,) = mrms._MAP_CACHE.values()
+    assert maps.map_y.size == 35 and maps.map_x.size == 69
+
+
+def test_cacomp_outside_mrms_has_no_signal():
+    ds = TestMRMSResampling()._make_dataset(fill_value=30)
+    region = RegionDef("CACOMP", -112, -98, 60, 75, 1, "CANADA")
+    result = _resample_mrms_to_region(ds, region)
+    assert result.dtype == np.uint8 and result.shape == (15, 14)
+    assert not result.any()
+
+
+def test_cacomp_cache_tracks_actual_grib_overlap(monkeypatch):
+    monkeypatch.setattr(mrms, "_MAP_CACHE", OrderedDict())
+    region = RegionDef("CACOMP", -141, -52, 41, 84, 1, "CANADA")
+    for north, west in [(55, -130), (53, -128), (55, -130)]:
+        ds = TestMRMSResampling()._make_dataset(
+            south=41, north=north, west=west, fill_value=30, dbz_value=30,
+        )
+        result = _resample_mrms_to_region(ds, region)
+        expected = np.zeros_like(result)
+        expected[84 - north:, max(12, west + 141):81] = 124
+        np.testing.assert_array_equal(result, expected)
+    assert len(mrms._MAP_CACHE) == 2
