@@ -1760,6 +1760,21 @@ Max concurrent HTTP connections when polling the WMO endpoints.
 | **Default** | `5` |
 | **Type** | integer |
 
+### `LIBREWXR_ALERTS_SIMPLIFY_METERS`
+
+Pipeline-only. Drops alert polygon vertices that move the boundary by less than
+this many metres before the alerts are stored and published. `0` keeps the
+source geometry. A lower vertex count shrinks the state snapshot and the memory
+every render worker spends rebuilding the polygons. See
+[alerts.md](alerts.md#polygon-simplification-at-ingest).
+
+| | |
+|---|---|
+| **Default** | `0` |
+| **Type** | float |
+| **Unit** | metres |
+| **Range** | `0`–`5000` |
+
 ### `LIBREWXR_ALERTS_CACHE_DIR`
 
 Cache directory for downloaded geocode tables (MeteoAlarm, DWD Warngebiete,

@@ -662,6 +662,11 @@ class Settings(BaseSettings):
     alerts_fetch_interval: int = 300  # 5 minutes, aligned to clock boundaries
     alerts_cache_dir: str = ""  # Geocode tables + NWS zones; empty = shared cache
     alerts_concurrency: int = 5  # Max concurrent WMO HTTP connections
+    # Pipeline-only: drop alert polygon vertices that move the boundary by
+    # less than this many metres before the alerts are stored and published.
+    # 0 keeps the source geometry.  Cuts the state snapshot and the memory
+    # every render worker spends rebuilding the polygons.
+    alerts_simplify_meters: float = Field(default=0.0, ge=0, le=5000)
 
     # Tile request tracking — observational only; surfaces hot tiles in /health
     # for diagnostic use.  Originally instrumentation for a planned adaptive

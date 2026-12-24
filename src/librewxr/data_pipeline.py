@@ -513,6 +513,7 @@ async def run_pipeline() -> None:
             cache_dir=str(alerts_cache),
             interval=settings.alerts_fetch_interval,
             concurrency=settings.alerts_concurrency,
+            simplify_meters=settings.alerts_simplify_meters,
         )
         await alerts_fetcher.start()
         logger.info(

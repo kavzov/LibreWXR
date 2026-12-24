@@ -156,10 +156,34 @@ with a multi-part geometry, not a hundred.
 | `LIBREWXR_ALERTS_ENABLED` | `true` | Master switch for the alert ingest, `/v2/alerts` and the MCP `get_active_alerts` tool. |
 | `LIBREWXR_ALERTS_FETCH_INTERVAL` | `300` | Clock-aligned ingest cadence, in seconds. |
 | `LIBREWXR_ALERTS_CONCURRENCY` | `5` | Max concurrent HTTP connections for the feed and CAP fetches. |
+| `LIBREWXR_ALERTS_SIMPLIFY_METERS` | `0` | Pipeline-only. Drops alert polygon vertices that move the boundary by less than this many metres before the alerts are stored and published. `0` keeps the source geometry. See [Polygon simplification at ingest](#polygon-simplification-at-ingest). |
 | `LIBREWXR_ALERTS_CACHE_DIR` | *(empty)* | Cache directory for the geocode tables and the NWS zone cache. Empty = shared `LIBREWXR_CACHE_DIR` (or the shared temporary-cache fallback). |
 
 The BoM table additionally needs `pyshp>=2.3`, which ships with the
 project's dependencies and is imported lazily by that one loader.
+
+### Polygon simplification at ingest
+
+Alert zones carry far more vertices than any consumer needs. NWS marine and
+coastal zones are the heaviest: one advisory can hold tens of thousands of
+points. The whole alert set goes into the state snapshot, and every render
+worker rebuilds every polygon each time the snapshot changes. The memory and
+CPU of that rebuild grow with the vertex count.
+
+`LIBREWXR_ALERTS_SIMPLIFY_METERS` makes the pipeline simplify each freshly
+fetched polygon once, before it reaches the store. Render workers need no
+setting: they load what the pipeline published.
+
+- The simplification preserves topology. No part and no hole is dropped.
+- The boundary moves by at most the configured distance. Rings that are
+  themselves about that small (islets) can move up to about twice as far.
+- A polygon keeps every vertex when its area would change by more than 1 %,
+  when the result is not a valid polygon, or when nothing would be saved.
+- `/v2/alerts` still applies its own `simplify` parameter on top.
+
+On a production snapshot of 2,284 alerts, `100` kept 30 % of 3.44 million
+vertices and cut the snapshot from 92 MB to 27 MB of JSON. One pass took
+about 5 seconds in a worker thread of the pipeline.
 
 See [docs/configuration-reference.md](configuration-reference.md) for
 the full per-variable descriptions.

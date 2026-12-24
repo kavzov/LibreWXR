@@ -38,7 +38,13 @@ from librewxr.data.alerts_fetcher import (
     _parse_cap_time,
     _rss_item_links,
 )
-from librewxr.data.alerts_store import AlertEntry, AlertsStore, ensure_valid_polygon
+from librewxr.data.alerts_store import (
+    AlertEntry,
+    AlertsStore,
+    ensure_valid_polygon,
+    simplify_alert_polygons,
+    simplify_polygon,
+)
 from librewxr.data.store import FrameStore
 from librewxr.tiles.cache import TileCache
 
@@ -2510,3 +2516,165 @@ class TestGeocodeCacheRobustness:
         await _download_dwd_layer(client, layer, dest)
 
         assert dest.exists()
+
+
+# ---------------------------------------------------------------------------
+# Alert polygon simplification (LIBREWXR_ALERTS_SIMPLIFY_METERS)
+# ---------------------------------------------------------------------------
+
+_DEG_PER_M = 1.0 / 111_320.0
+
+
+def _wiggly_ring(cx, cy, radius_deg, n=2000, wiggle_m=20.0):
+    """Closed ring: a circle with a small deterministic ripple on the radius."""
+    import math
+
+    coords = []
+    for i in range(n):
+        angle = 2 * math.pi * i / n
+        r = radius_deg + wiggle_m * _DEG_PER_M * math.sin(37 * angle)
+        coords.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return coords
+
+
+def _vertex_count(geom):
+    import shapely
+
+    return int(shapely.get_num_coordinates(geom))
+
+
+def _entry_with(polygon, source_id="nws-api", url="https://example.com/simplify"):
+    return AlertEntry(
+        source_id=source_id,
+        event="Small Craft Advisory",
+        description="d",
+        severity="Minor",
+        effective="2026-05-07T00:00:00+00:00",
+        expires="2099-05-07T00:00:00+00:00",
+        area_desc="Coastal waters",
+        url=url,
+        polygon=polygon,
+    )
+
+
+@pytest.mark.alerts
+class TestSimplifyPolygon:
+    def test_zero_tolerance_and_none_pass_through(self):
+        poly = Polygon(_wiggly_ring(-70.0, 40.0, 0.5))
+        assert simplify_polygon(poly, 0) is poly
+        assert simplify_polygon(None, 100) is None
+
+    def test_drops_vertices_and_keeps_the_footprint(self):
+        import shapely
+
+        poly = Polygon(_wiggly_ring(-70.0, 40.0, 0.5))
+        simplified = simplify_polygon(poly, 100)
+
+        assert simplified is not poly
+        assert simplified.is_valid
+        assert _vertex_count(simplified) < _vertex_count(poly) / 4
+        assert abs(simplified.area - poly.area) / poly.area < 0.005
+        # Every original vertex stays within the tolerance of the new boundary.
+        distances = shapely.distance(
+            simplified.boundary, shapely.points(shapely.get_coordinates(poly))
+        )
+        assert float(distances.max()) <= 100 * _DEG_PER_M * 1.001
+
+    def test_point_answers_away_from_the_boundary_do_not_change(self):
+        poly = Polygon(_wiggly_ring(-70.0, 40.0, 0.5))
+        simplified = simplify_polygon(poly, 100)
+
+        assert simplified.contains(Point(-70.0, 40.0))
+        assert simplified.contains(Point(-70.0 + 0.495, 40.0))
+        assert not simplified.contains(Point(-70.0 + 0.505, 40.0))
+
+    def test_keeps_every_part_and_hole(self):
+        shell = _wiggly_ring(-70.0, 40.0, 0.5)
+        hole = _wiggly_ring(-70.0, 40.0, 0.1, n=600)[::-1]
+        island = _wiggly_ring(-68.0, 40.0, 0.05, n=600)
+        multi = MultiPolygon([Polygon(shell, [hole]), Polygon(island)])
+
+        simplified = simplify_polygon(multi, 100)
+
+        assert isinstance(simplified, MultiPolygon)
+        assert len(simplified.geoms) == 2
+        assert sorted(len(part.interiors) for part in simplified.geoms) == [0, 1]
+        assert _vertex_count(simplified) < _vertex_count(multi) / 4
+        # A point in the hole stays outside the alert.
+        assert not simplified.contains(Point(-70.0, 40.0))
+
+    def test_small_polygon_that_would_change_shape_keeps_every_vertex(self):
+        # ~150 m across: a 100 m tolerance would reshape it, so it is kept.
+        ring = _wiggly_ring(10.0, 50.0, 75 * _DEG_PER_M, n=60, wiggle_m=25.0)
+        small = Polygon(ring)
+        assert simplify_polygon(small, 100) is small
+
+    def test_already_simple_polygon_is_returned_unchanged(self):
+        box = Polygon([(-105.5, 39.0), (-105.0, 39.0), (-105.0, 39.5), (-105.5, 39.5)])
+        assert simplify_polygon(box, 100) is box
+
+    def test_simplify_alert_polygons_reports_vertex_counts(self):
+        poly = Polygon(_wiggly_ring(-70.0, 40.0, 0.5))
+        alerts = [_entry_with(poly), _entry_with(None, url="https://example.com/none")]
+
+        before, after = simplify_alert_polygons(alerts, 100)
+
+        assert before == _vertex_count(poly)
+        assert after == _vertex_count(alerts[0].polygon) < before
+        assert alerts[1].polygon is None
+
+    def test_simplified_polygons_survive_the_snapshot_round_trip(self):
+        alerts = [_entry_with(Polygon(_wiggly_ring(-70.0, 40.0, 0.5)))]
+        simplify_alert_polygons(alerts, 100)
+        producer = AlertsStore()
+        producer.replace_all(alerts)
+
+        consumer = AlertsStore()
+        consumer.__setstate__(json.loads(json.dumps(producer.__getstate__())))
+
+        restored = consumer.alerts[0].polygon
+        assert restored.is_valid
+        assert restored.equals(alerts[0].polygon)
+
+
+@pytest.mark.alerts
+class TestFetcherSimplifiesPolygons:
+    def _client(self):
+        feature = _nws_poly_feature("urn:oid:wiggly")
+        feature["geometry"] = {
+            "type": "Polygon",
+            "coordinates": [[list(c) for c in _wiggly_ring(-70.0, 40.0, 0.5)]
+                            + [list(_wiggly_ring(-70.0, 40.0, 0.5)[0])]],
+        }
+        return _FakeNwsClient({
+            _WMO_SOURCES_URL: _FakeNwsResponse(500),
+            _NWS_ACTIVE_URL: _FakeNwsResponse(200, {"features": [feature]}),
+        })
+
+    async def _run(self, tmp_path, store, **kwargs):
+        client = self._client()
+        fetcher = WMOAlertsFetcher(store=store, cache_dir=str(tmp_path), **kwargs)
+
+        async def _get_client():
+            return client
+
+        fetcher._get_client = _get_client  # type: ignore[method-assign]
+        await fetcher._fetch_once()
+
+    async def test_default_keeps_the_source_geometry(self, tmp_path):
+        store = AlertsStore()
+        await self._run(tmp_path, store)
+        assert _vertex_count(store.alerts[0].polygon) == 2001
+
+    async def test_setting_simplifies_fresh_alerts_only(self, tmp_path):
+        kept_polygon = Polygon(_wiggly_ring(2.0, 48.0, 0.5))
+        store = AlertsStore()
+        store.replace_all([_entry_with(kept_polygon, source_id="fr-meteofrance-fr")])
+
+        await self._run(tmp_path, store, simplify_meters=100)
+
+        by_source = {a.source_id: a for a in store.alerts}
+        assert _vertex_count(by_source["nws-api"].polygon) < 500
+        assert by_source["nws-api"].polygon.is_valid
+        # Entries taken back from the store are not processed again.
+        assert by_source["fr-meteofrance-fr"].polygon is kept_polygon

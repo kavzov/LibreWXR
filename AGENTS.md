@@ -234,6 +234,7 @@ All config via `LIBREWXR_*` env vars or `.env` file. Settings defined in `src/li
 - `LIBREWXR_ALERTS_FETCH_INTERVAL`: default 300s
 - `LIBREWXR_ALERTS_CACHE_DIR`: local WMO CAP cache dir (explicit path takes precedence; default empty = shared cache)
 - `LIBREWXR_ALERTS_CONCURRENCY`: parallel alert fetches (default 5)
+- `LIBREWXR_ALERTS_SIMPLIFY_METERS`: pipeline-only polygon simplification tolerance in metres (default 0 = off)
 
 **Other:**
 - `LIBREWXR_CACHE_DIR`: persistent disk cache shared by the pipeline + renderers; empty = per-host tempdir fallback with a one-time warning
