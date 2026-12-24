@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import httpx
 from lxml import etree
@@ -605,12 +605,15 @@ class WMOAlertsFetcher:
         timeout: float = 30.0,
         concurrency: int = 5,
         simplify_meters: float = 0.0,
+        on_update: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         self._store = store
         self._interval = interval
         self._timeout = timeout
         self._concurrency = concurrency
         self._simplify_meters = simplify_meters
+        # Awaited after every store replacement (the alerts artifact hook).
+        self._on_update = on_update
         self._client: Optional[httpx.AsyncClient] = None
         self._task: Optional[asyncio.Task] = None
         self._geocode_providers = build_default_providers()
@@ -844,6 +847,12 @@ class WMOAlertsFetcher:
         self._store.replace_all(
             (already_stored or []) + fresh, fetch_success=fetch_success
         )
+        if self._on_update is not None:
+            try:
+                await self._on_update()
+            except Exception:
+                # The store is already replaced; the hook must not fail the cycle.
+                logger.exception("Alerts update hook failed")
 
     async def _fetch_once(self) -> None:
         """Full ingest pipeline."""

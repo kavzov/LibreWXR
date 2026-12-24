@@ -1775,6 +1775,58 @@ every render worker spends rebuilding the polygons. See
 | **Unit** | metres |
 | **Range** | `0`–`5000` |
 
+### `LIBREWXR_ALERTS_ARTIFACT_ENABLED`
+
+Pipeline-only. After every alert cycle the pipeline also writes the alerts to
+`<cache_dir>/alerts-artifact/alerts.sqlite`. The alerts reader
+(`python -m librewxr.alerts_reader`) answers `/v2/alerts` from that file. The
+write is atomic: a reader sees the old file or the new file. See
+[alerts.md](alerts.md#alerts-reader).
+
+| | |
+|---|---|
+| **Default** | `false` |
+| **Type** | boolean |
+
+### `LIBREWXR_ALERTS_IN_SNAPSHOT`
+
+Pipeline-only. `false` keeps the alerts out of the `state.json` snapshot. Use
+it only together with `LIBREWXR_ALERTS_ARTIFACT_ENABLED=true` and the alerts
+reader: render workers and the MCP `get_active_alerts` tool then receive no
+alerts. Disable the alerts in the render workers
+(`LIBREWXR_ALERTS_WORKER_ENABLED=false`) before you set this to `false`.
+
+| | |
+|---|---|
+| **Default** | `true` |
+| **Type** | boolean |
+
+### `LIBREWXR_ALERTS_WORKER_ENABLED`
+
+Render-worker-only. `false` makes the render worker skip the alerts section of
+the snapshot without parsing it. The worker then holds no alert polygon,
+answers `/v2/alerts` with `503`, and reports `{"enabled": false}` in the
+`alerts` section of `/health`. The pipeline ignores this setting, so the
+pipeline and the workers can share one environment file.
+
+| | |
+|---|---|
+| **Default** | `true` |
+| **Type** | boolean |
+
+### `LIBREWXR_ALERTS_READER_MAX_AGE`
+
+Alerts-reader-only. The reader answers `503` when the alerts artifact is older
+than this many seconds. `0` serves an artifact of any age. The reader always
+removes expired alerts at request time.
+
+| | |
+|---|---|
+| **Default** | `0` |
+| **Type** | integer |
+| **Unit** | seconds |
+| **Range** | `0` and up |
+
 ### `LIBREWXR_ALERTS_CACHE_DIR`
 
 Cache directory for downloaded geocode tables (MeteoAlarm, DWD Warngebiete,

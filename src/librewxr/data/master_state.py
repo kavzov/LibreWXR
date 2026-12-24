@@ -52,6 +52,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -406,13 +407,80 @@ def dump_state(
     )
 
 
-def load_state(cache_dir: Path) -> dict[str, Any] | None:
+_JSON_STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
+
+
+def _object_member_end(raw: bytes, start: int) -> int | None:
+    """Return the index just after the JSON object or array at ``start``.
+
+    The value must be a member of a JSON object (the next token after it is
+    ``,`` + a key string, or a closing bracket).  The scan only walks the
+    string literals and counts brackets between them, so megabytes of
+    coordinate numbers cost a few ``bytes.count`` calls and no Python
+    objects.  Returns None when the text does not fit that shape.
+    """
+    if raw[start:start + 1] not in (b"{", b"["):
+        return None
+    depth = 0
+    pos = start
+    size = len(raw)
+    strings = _JSON_STRING.finditer(raw, start)
+    while True:
+        match = next(strings, None)
+        gap_end = match.start() if match is not None else size
+        depth += (
+            raw.count(b"{", pos, gap_end) + raw.count(b"[", pos, gap_end)
+            - raw.count(b"}", pos, gap_end) - raw.count(b"]", pos, gap_end)
+        )
+        if depth <= 0:
+            # The value closed in this gap.  After it the gap can hold only
+            # closing brackets of the parents: walk back over those.
+            index = gap_end
+            closers = 1 - depth
+            while closers:
+                index -= 1
+                if index < pos:
+                    return None
+                if raw[index] in b"}]":
+                    closers -= 1
+            return index + 1
+        if match is None:
+            return None
+        pos = match.end()
+
+
+def _strip_store_sections(raw: bytes, names: tuple[str, ...]) -> bytes:
+    """Replace the value of each named store with ``null`` before parsing.
+
+    Used for sections a consumer does not load at all: the alerts section
+    is nearly the whole snapshot, and a render worker that does not serve
+    alerts must not build its polygons as Python objects on every cycle.
+    A section that cannot be located safely is left in place; the caller
+    drops it after the parse.
+    """
+    for name in names:
+        key = re.search(rb'"' + re.escape(name.encode()) + rb'"\s*:\s*', raw)
+        if key is None:
+            continue
+        end = _object_member_end(raw, key.end())
+        if end is None:
+            continue
+        raw = raw[:key.end()] + b"null" + raw[end:]
+    return raw
+
+
+def load_state(
+    cache_dir: Path, skip_stores: tuple[str, ...] = (),
+) -> dict[str, Any] | None:
     """Read ``state.json`` from ``cache_dir``.
 
     Returns the parsed payload (with ``version`` / ``written_at`` /
     ``stores`` keys) or ``None`` if the file is absent.  Raises if the
     file exists but is malformed — callers should let those propagate
     so the worker fails loudly on corruption.
+
+    ``skip_stores`` names store sections the caller does not use.  They are
+    cut from the text before the JSON parse and are absent from the result.
     """
     path = Path(cache_dir) / STATE_FILENAME
     if not path.exists():
@@ -420,7 +488,31 @@ def load_state(cache_dir: Path) -> dict[str, Any] | None:
     raw = path.read_bytes()
     if raw[:2] == b"\x1f\x8b":
         raw = gzip.decompress(raw)
-    payload = json.loads(raw)
+    payload = None
+    if skip_stores:
+        try:
+            payload = json.loads(_strip_store_sections(raw, skip_stores))
+        except ValueError:
+            payload = None
+        else:
+            # The cut is right only if each skipped store is now empty.
+            cut_stores = payload.get("stores") if isinstance(payload, dict) else None
+            if not isinstance(cut_stores, dict) or any(
+                cut_stores.get(name) is not None for name in skip_stores
+            ):
+                payload = None
+        if payload is None:
+            # The cut went wrong.  Parse the full text instead.
+            logger.warning(
+                "Could not skip %s in state.json before parsing",
+                ", ".join(skip_stores),
+            )
+    if payload is None:
+        payload = json.loads(raw)
+    del raw
+    if skip_stores and isinstance(payload.get("stores"), dict):
+        for name in skip_stores:
+            payload["stores"].pop(name, None)
     version = payload.get("version")
     if version != STATE_VERSION:
         logger.warning(
@@ -519,6 +611,16 @@ def _apply_render_state(
     return refreshed
 
 
+def render_skip_stores(stores: dict[str, Any]) -> tuple[str, ...]:
+    """Name the heavy snapshot sections a render worker does not load.
+
+    Only the alerts qualify: a worker without an alert store
+    (``LIBREWXR_ALERTS_ENABLED=false`` or
+    ``LIBREWXR_ALERTS_WORKER_ENABLED=false``) skips that section unparsed.
+    """
+    return ("alerts_store",) if stores.get("alerts_store") is None else ()
+
+
 def state_mtime(cache_dir: Path) -> float | None:
     """Return the modification time of ``state.json`` (or ``None``).
 
@@ -558,7 +660,7 @@ def _load_and_apply_state(
     Returns the payload with only the alert version retained, plus the
     refreshed stores. The payload is ``None`` if the snapshot file vanished.
     """
-    payload = load_state(cache_dir)
+    payload = load_state(cache_dir, skip_stores=render_skip_stores(stores))
     if payload is None:
         return None, []
     refreshed = _apply_render_state(payload, stores, prev_payload=prev_payload)
