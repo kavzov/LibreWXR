@@ -65,6 +65,50 @@ services:
       <<: *pool-renderer-environment
       LIBREWXR_LOG_FILE: /logs/librewxr-secondary.log
 
+  # Answers /v2/alerts from the alerts artifact of the pipeline. The router
+  # sends /v2/alerts here first. Without the artifact
+  # (LIBREWXR_ALERTS_ARTIFACT_ENABLED=false) the reader answers 503 and the
+  # router sends the request to the renderers. See docs/alerts.md.
+  alerts-reader:
+    profiles: ["multi", "single"]
+    build: .
+    command: ["python", "-m", "librewxr.alerts_reader"]
+    env_file:
+      - .env
+    environment:
+      LIBREWXR_CACHE_DIR: /data/cache
+      LIBREWXR_HOST: 0.0.0.0
+      LIBREWXR_PORT: "8080"
+      LIBREWXR_LOG_FILE: ""
+    volumes:
+      - librewxr-cache:/data/cache:ro
+    depends_on:
+      - pipeline
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   renderer-router:
     profiles: ["multi", "single"]
     image: ${LIBREWXR_NGINX_IMAGE:-docker.io/library/nginx@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de}
@@ -76,6 +120,7 @@ services:
     depends_on:
       - renderer
       - renderer-secondary
+      - alerts-reader
     restart: unless-stopped
     stop_grace_period: 15s
     read_only: true

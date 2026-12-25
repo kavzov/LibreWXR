@@ -330,8 +330,10 @@ Measured on 2,300 to 2,430 alerts with `LIBREWXR_ALERTS_SIMPLIFY_METERS=100`
 
 ### Compose service and reverse proxy
 
-The reader is one more service on the image of the pipeline. An example for
-the renderer pool of `docker-compose.pool.yml`:
+The reader is one more service on the image of the pipeline.
+`docker-compose.pool.yml` has this service, and
+`deploy/renderer-pool.nginx.conf` has the route below. The short form of the
+service:
 
 ```yaml
 services:
@@ -352,7 +354,7 @@ services:
       retries: 3
 ```
 
-In `deploy/renderer-pool.nginx.conf`, send `/v2/alerts` to the reader. With
+`deploy/renderer-pool.nginx.conf` sends `/v2/alerts` to the reader. With
 the fallback below, a request goes to the renderers when the reader is down
 or has no artifact. While the render workers still load the alerts, the
 fallback gives a full answer. After that, it gives the `503` of the workers.
