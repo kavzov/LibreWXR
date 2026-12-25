@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Joshua Kimsey
 import io
+from dataclasses import replace
+from datetime import datetime
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -10,6 +13,7 @@ pytestmark = pytest.mark.sources
 
 from librewxr.data.regions import REGIONS, resolve_regions
 from librewxr.sources.regional.north_america.canada.radar.msc_canada import (
+    source as msc,
     _MSC_CANADA_PALETTE,
     _decode_msc_canada_png,
     _mmhr_to_dbz,
@@ -153,6 +157,55 @@ class TestPaletteDecoder:
         out = _decode_msc_canada_png(png)
         assert out[0, 0] == pytest.approx(187, abs=2)
 
+    def test_chunk_edges_alpha_threshold_and_first_tie(self, monkeypatch):
+        monkeypatch.setattr(msc, "_MSC_CANADA_DECODE_CHUNK_PIXELS", 3)
+        monkeypatch.setattr(msc, "_MSC_CANADA_PALETTE", (
+            (10, 20, 30, 1.0), (14, 20, 30, 10.0),
+        ))
+        transparent = (10, 20, 30, 0)
+        pixels = [
+            transparent, transparent, transparent,
+            (12, 20, 30, 1), (10, 28, 30, 128), (14, 20, 30, 255),
+            (10, 28, 31, 255), transparent, (14, 20, 30, 2),
+            (255, 255, 255, 255),
+        ]
+        # 1 and 10 mm/h encode to 110 and 142. Squared distances 64
+        # and 65 straddle the inclusive limit. A tie uses the first anchor.
+        result = _decode_msc_canada_png(self._make_png(pixels))
+        assert result.dtype == np.uint8
+        np.testing.assert_array_equal(result, [[0, 0, 0, 110, 110, 142, 0, 0, 142, 0]])
+
+    async def test_unavailable_slot_then_transparent_png_stops_fallback(self, monkeypatch):
+        source = msc.MSCCanadaSource()
+        png = self._make_png([(152, 203, 254, 0)])
+        get = AsyncMock(side_effect=[None, msc.httpx.Response(200, content=png)])
+        monkeypatch.setattr(msc, "retry_get", get)
+        monkeypatch.setattr(source, "_get_client", AsyncMock())
+        region = replace(REGIONS["CACOMP"], grid_width=1, grid_height=1)
+        result = await source.fetch_archive_frame(region, datetime(2026, 1, 1))
+        np.testing.assert_array_equal(result, [[0]])
+        assert get.await_count == 2
+        assert "2025-12-31T23:54:00Z" in get.await_args.args[1]
+
+    async def test_geomet_xml_wrong_grid_then_valid_png(self, monkeypatch):
+        source = msc.MSCCanadaSource()
+        region = replace(REGIONS["CACOMP"], grid_width=2, grid_height=1)
+        pixel = (*_MSC_CANADA_PALETTE[0][:3], 255)
+        responses = [
+            msc.httpx.Response(200, headers={"Content-Type": "text/xml; charset=UTF-8"},
+                               content=b'<ServiceException code="NoMatch" locator="time"/>'),
+            msc.httpx.Response(200, content=self._make_png([pixel])),
+            msc.httpx.Response(200, content=self._make_png([pixel, pixel])),
+        ]
+        get = AsyncMock(side_effect=responses)
+        monkeypatch.setattr(msc, "retry_get", get)
+        monkeypatch.setattr(source, "_get_client", AsyncMock())
+        out = await source.fetch_archive_frame(region, datetime(2026, 12, 24, 18, 41, 30))
+        assert out.shape == (1, 2) and out.all()
+        assert [c.args[1].split("&TIME=")[1] for c in get.await_args_list] == [
+            "2026-12-24T18:36:00Z", "2026-12-24T18:30:00Z", "2026-12-24T18:24:00Z",
+        ]
+
     def test_bad_png_returns_none(self):
         out = _decode_msc_canada_png(b"not a png")
         assert out is None
@@ -168,3 +221,33 @@ class TestCanadaTileOverlap:
         region = REGIONS["CACOMP"]
         # z=4, x=8, y=5 is over central Europe
         assert not tile_overlaps_region(region, z=4, x=8, y=5)
+
+
+@pytest.mark.parametrize(("when", "slot"), [
+    ("2026-12-24T18:41:30+00:00", "2026-12-24T18:36:00Z"),
+    ("2026-12-24T18:40:00", "2026-12-24T18:36:00Z"),
+    ("2026-12-24T18:42:00+00:00", "2026-12-24T18:42:00Z"),
+    ("2026-12-25T00:02:59.999+02:00", "2026-12-24T22:00:00Z"),
+])
+async def test_geomet_archive_uses_previous_utc_slot(monkeypatch, when, slot):
+    source = msc.MSCCanadaSource()
+    fetch = AsyncMock(return_value=np.zeros((1, 1), dtype=np.uint8))
+    monkeypatch.setattr(source, "_fetch", fetch)
+    await source.fetch_archive_frame(REGIONS["CACOMP"], datetime.fromisoformat(when))
+    fetch.assert_awaited_once_with(REGIONS["CACOMP"], slot)
+
+
+async def test_geomet_live_retries_exact_slots_across_midnight(monkeypatch):
+    source = msc.MSCCanadaSource()
+    region = REGIONS["CACOMP"]
+    now = datetime.fromisoformat("2026-01-01T00:08:17+00:00")
+    monkeypatch.setattr(msc.time, "time", lambda: now.timestamp())
+    fetch = AsyncMock(return_value=None)
+    monkeypatch.setattr(source, "_fetch", fetch)
+    assert await source.fetch_frame(region, 5) is None
+    assert [call.args[1] for call in fetch.await_args_list] == [
+        "2026-01-01T00:00:00Z", "2025-12-31T23:54:00Z", "2025-12-31T23:48:00Z",
+    ]
+    fetch.reset_mock()
+    await source.fetch_frame(region, 0)
+    fetch.assert_awaited_once_with(region, None)

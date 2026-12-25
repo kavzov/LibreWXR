@@ -662,6 +662,27 @@ class Settings(BaseSettings):
     alerts_fetch_interval: int = 300  # 5 minutes, aligned to clock boundaries
     alerts_cache_dir: str = ""  # Geocode tables + NWS zones; empty = shared cache
     alerts_concurrency: int = 5  # Max concurrent WMO HTTP connections
+    # Pipeline-only: drop alert polygon vertices that move the boundary by
+    # less than this many metres before the alerts are stored and published.
+    # 0 keeps the source geometry.  Cuts the state snapshot and the memory
+    # every render worker spends rebuilding the polygons.
+    alerts_simplify_meters: float = Field(default=0.0, ge=0, le=5000)
+    # Pipeline-only: after every alert cycle, also write the alerts to
+    # <cache_dir>/alerts-artifact/alerts.sqlite.  The alerts reader
+    # (python -m librewxr.alerts_reader) answers /v2/alerts from that file.
+    alerts_artifact_enabled: bool = False
+    # Pipeline-only: keep the alerts in the state.json snapshot.  False
+    # needs the artifact and the alerts reader: render workers and MCP then
+    # receive no alerts.
+    alerts_in_snapshot: bool = True
+    # Render-worker-only: load the alerts from the snapshot.  False skips
+    # the alerts section without parsing it; the worker then answers
+    # /v2/alerts with 503 and reports alerts as disabled in /health.
+    alerts_worker_enabled: bool = True
+    # Alerts-reader-only: answer 503 when the artifact is older than this
+    # many seconds.  0 serves an artifact of any age (expired alerts are
+    # always removed at request time).
+    alerts_reader_max_age: int = Field(default=0, ge=0)
 
     # Tile request tracking — observational only; surfaces hot tiles in /health
     # for diagnostic use.  Originally instrumentation for a planned adaptive

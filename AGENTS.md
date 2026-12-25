@@ -25,6 +25,7 @@ Always use the project venv `.venv/`; never install to system Python.
 python -m librewxr.main          # dev server (auto-spawns the data pipeline as a child; render worker)
 python -m librewxr.data_pipeline # standalone fetcher (the pipeline main.py auto-spawns)
 python -m librewxr.mcp           # standalone MCP stdio server (also the librewxr-mcp console script)
+python -m librewxr.alerts_reader # optional: small process that answers /v2/alerts from the alerts artifact
 pytest                            # all tests
 pytest -m api                     # by marker
 pytest tests/test_renderer.py     # single file
@@ -43,6 +44,7 @@ No linter/formatter/typechecker is configured — there is no `ruff`, `mypy`, `b
 src/librewxr/
   main.py            # FastAPI app, lifespan, uvicorn entry point
   data_pipeline.py   # Standalone fetcher process (multi-worker deployment)
+  alerts_reader.py   # Optional alerts-reader process: /v2/alerts + /health from the alerts artifact (no render imports)
   config.py          # Pydantic Settings (all LIBREWXR_* env vars)
   memory.py          # Memory pressure monitor (cgroup-aware)
   logging_setup.py   # Shared log-level normalization + rotating file setup
@@ -95,6 +97,7 @@ src/librewxr/
     storm_cells.py   # Storm-cell detection + StormCellStore (?cells= overlay)
     worker_pulse.py  # Per-render-worker health pulses (<cache_dir>/workers/)
     alerts_fetcher.py / alerts_store.py   # WMO weather alerts
+    alerts_artifact.py                    # Alerts artifact (SQLite): pipeline writer + reader-side /v2/alerts answers
     lightning_fetcher.py   # GOES GLM flash fetch loop (pipeline-owned, clock-aligned)
     lightning_store.py    # Flash-point store (on-disk artifact handoff, no state.json section)
     master_state.py  # Multi-worker state.json snapshot
@@ -149,7 +152,7 @@ Docker Compose uses profiles: `COMPOSE_PROFILES=multi` starts the `pipeline` + `
 - **Satellite:** NOAA GMGSI hourly global mosaic (LW + VIS), composited at render time as VIS-over-LW with a natural day/night terminator. Latitude grid is Mercator-spaced.
 - **Nowcasting:** Radar extrapolation + IFS blending with spatial feathering at radar boundaries. Full-longitude regions (`RegionDef.is_global`, e.g. the global RRQPE band) get wrap-aware optical flow and remap so content advecting across the ±180° seam re-enters on the other side instead of zeroing at a hard edge.
 - **Memory:** Heavily uses numpy memmap (temp files) for radar frames, ECMWF grids, and nowcast data. Memory monitor is cgroup-aware for multi-worker. See docker-compose.yml for RAM guidance.
-- **Weather alerts:** WMO CAP alerts via `alerts_fetcher.py` (async HTTP) + `alerts_store.py`. The pipeline owns fetching; render workers read via the `state.json` snapshot.
+- **Weather alerts:** WMO CAP alerts via `alerts_fetcher.py` (async HTTP) + `alerts_store.py`. The pipeline owns fetching; render workers read via the `state.json` snapshot. Optional split (all off by default, see `docs/alerts.md`): the pipeline also writes `alerts_artifact.py`'s SQLite file after each alert cycle, `python -m librewxr.alerts_reader` answers `/v2/alerts` from it, and render workers with `LIBREWXR_ALERTS_WORKER_ENABLED=false` skip the alerts section of the snapshot unparsed. The `/v2/alerts` answer logic exists twice (`api/routes.py` and `data/alerts_artifact.py`); `tests/test_alerts_artifact.py` holds the two equal, so change them together.
 - **Worker pulses:** Every render process writes a small JSON pulse to `<cache_dir>/workers/worker_<hostname>-<pid>.json` every ~15s (jittered, atomic tmp+os.replace; see `src/librewxr/data/worker_pulse.py`); `/health` aggregates fresh pulses (mtime-filtered, lock-free) into an additive top-level `cluster` section - workers_reporting, container cgroup anon/file/shmem/current split, per-worker RSS/PSS and age, summed PSS / tile-cache / coord-cache / request counters with hit ratios recomputed from sums. The pulse loop runs in the render lifespan (both the auto-spawned bare-metal process and Docker render workers); the pipeline publishes a separate `workers/pipeline.json` with RSS/PSS and freshness, excluded from render-worker totals. Container `current_mb` comes from the kernel usage file; cache eviction still uses anon+shmem, the fork thresholds (80/85/90%), two-check hysteresis and 60-second cooldown. See [memory diagnostics backport](docs/memory-diagnostics-backport-2026-11-17.md).
 - **Shared stores:** three best-effort on-disk stores under `cache_dir` shared by pipeline + renderers — `data/coord_store.py` (tile-coordinate arrays computed once per fetch cycle globally instead of per worker), `tiles/shared_tile_store.py` (encoded tile bytes, multi-mode only, content-versioned keys so stale entries are unreachable between fetch cycles), and `data/precip_mask.py` (per-timestamp global 0.5° precip mask gating the multi-worker empty-tile fast path).
 - **Storm cells:** `data/storm_cells.py` thresholds the latest radar frame per region (default 40 dBZ), groups contiguous pixels with cv2 connected components, filters cells under 25 km², and derives each cell's motion vector from the same optical-flow field as `?arrows=`; cells live in `StormCellStore` and are drawn as a present-time `?cells=light|dark` tile overlay (does not affect the geometry cache). See `docs/storm-cells.md`.
@@ -234,6 +237,11 @@ All config via `LIBREWXR_*` env vars or `.env` file. Settings defined in `src/li
 - `LIBREWXR_ALERTS_FETCH_INTERVAL`: default 300s
 - `LIBREWXR_ALERTS_CACHE_DIR`: local WMO CAP cache dir (explicit path takes precedence; default empty = shared cache)
 - `LIBREWXR_ALERTS_CONCURRENCY`: parallel alert fetches (default 5)
+- `LIBREWXR_ALERTS_SIMPLIFY_METERS`: pipeline-only polygon simplification tolerance in metres (default 0 = off)
+- `LIBREWXR_ALERTS_ARTIFACT_ENABLED`: pipeline-only; write the alerts artifact for the alerts reader (default false)
+- `LIBREWXR_ALERTS_IN_SNAPSHOT`: pipeline-only; keep the alerts in `state.json` (default true)
+- `LIBREWXR_ALERTS_WORKER_ENABLED`: render-worker-only; load the alerts from the snapshot (default true)
+- `LIBREWXR_ALERTS_READER_MAX_AGE`: alerts-reader-only; oldest artifact served, seconds (default 0 = any age)
 
 **Other:**
 - `LIBREWXR_CACHE_DIR`: persistent disk cache shared by the pipeline + renderers; empty = per-host tempdir fallback with a one-time warning

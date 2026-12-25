@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import random
@@ -37,6 +38,7 @@ import cv2
 import psutil
 
 from librewxr.config import resolve_cache_dir, resolve_volatile_dir, settings
+from librewxr.data.alerts_artifact import write_alerts_artifact
 from librewxr.data.alerts_fetcher import WMOAlertsFetcher
 from librewxr.data.alerts_store import AlertsStore
 from librewxr.data.coverage import (
@@ -197,6 +199,46 @@ async def publish_state_snapshot(
             logger.exception("Failed to dump master state snapshot")
             break
     return None
+
+
+def stores_for_snapshot(stores: dict) -> dict:
+    """Return the stores that go into ``state.json``.
+
+    ``LIBREWXR_ALERTS_IN_SNAPSHOT=false`` leaves the alerts out: the alerts
+    reader then serves them from the alerts artifact, and the render workers
+    stop reading megabytes of polygons on every cycle.
+    """
+    if stores.get("alerts_store") is None or settings.alerts_in_snapshot:
+        return stores
+    if settings.alerts_artifact_enabled:
+        logger.info("Alerts: kept out of state.json (alerts artifact only)")
+    else:
+        logger.warning(
+            "Alerts: LIBREWXR_ALERTS_IN_SNAPSHOT is false and "
+            "LIBREWXR_ALERTS_ARTIFACT_ENABLED is false, so the fetched "
+            "alerts are published nowhere"
+        )
+    return {**stores, "alerts_store": None}
+
+
+async def publish_alerts_artifact(alerts_store: AlertsStore, cache_dir: Path) -> None:
+    """Write the alerts artifact after an alert cycle replaced the store.
+
+    The three reads run on the event loop with no await between them, so
+    they belong to one store replacement.  The file work runs in a worker
+    thread.  A failed write is logged and the previous artifact stays in
+    place.
+    """
+    entries = alerts_store.alerts
+    last_updated = alerts_store.last_updated
+    fetch_success = alerts_store.fetch_success
+    try:
+        await asyncio.to_thread(
+            write_alerts_artifact, cache_dir, entries,
+            last_updated=last_updated, fetch_success=fetch_success,
+        )
+    except Exception:
+        logger.exception("Failed to write the alerts artifact")
 
 
 def restore_motion_ring(nowcast_store: NowcastStore, cache_dir: Path) -> int:
@@ -412,6 +454,9 @@ async def run_pipeline() -> None:
         "precip_mask": precip_mask_store,
     }
 
+    # LIBREWXR_ALERTS_IN_SNAPSHOT=false keeps the alerts out of state.json.
+    snapshot_stores = stores_for_snapshot(stores)
+
     async def on_cycle_complete() -> None:
         # Pin before the snapshot, so every published frame carries its fill
         # (a frame is pinned once; frames restored at startup reopen theirs).
@@ -426,7 +471,8 @@ async def run_pipeline() -> None:
         except Exception:
             logger.exception("Failed to build precip mask")
         payload = await publish_state_snapshot(
-            stores, cache_dir, settings.state_retention_generations, nowcast_store,
+            snapshot_stores, cache_dir, settings.state_retention_generations,
+            nowcast_store,
         )
         snapshot_written = payload is not None
         # A restarted pipeline starts with an empty in-memory timeline, so
@@ -513,11 +559,18 @@ async def run_pipeline() -> None:
             cache_dir=str(alerts_cache),
             interval=settings.alerts_fetch_interval,
             concurrency=settings.alerts_concurrency,
+            simplify_meters=settings.alerts_simplify_meters,
+            on_update=(
+                functools.partial(publish_alerts_artifact, alerts_store, cache_dir)
+                if settings.alerts_artifact_enabled else None
+            ),
         )
         await alerts_fetcher.start()
         logger.info(
-            "Alerts: WMO ingest started (interval=%ds)",
+            "Alerts: WMO ingest started (interval=%ds, artifact=%s, in_snapshot=%s)",
             settings.alerts_fetch_interval,
+            "on" if settings.alerts_artifact_enabled else "off",
+            "yes" if settings.alerts_in_snapshot else "no",
         )
 
     # Lightning rides its own clock-aligned task (never coupled to the radar

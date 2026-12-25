@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import httpx
 from lxml import etree
@@ -23,7 +23,12 @@ from librewxr.data.alert_geocodes import (
     ensure_loaded,
     resolve,
 )
-from librewxr.data.alerts_store import AlertEntry, AlertsStore, ensure_valid_polygon
+from librewxr.data.alerts_store import (
+    AlertEntry,
+    AlertsStore,
+    ensure_valid_polygon,
+    simplify_alert_polygons,
+)
 from librewxr.data.retry import retry_get
 
 logger = logging.getLogger(__name__)
@@ -599,11 +604,16 @@ class WMOAlertsFetcher:
         interval: int = 300,
         timeout: float = 30.0,
         concurrency: int = 5,
+        simplify_meters: float = 0.0,
+        on_update: Optional[Callable[[], Awaitable[None]]] = None,
     ):
         self._store = store
         self._interval = interval
         self._timeout = timeout
         self._concurrency = concurrency
+        self._simplify_meters = simplify_meters
+        # Awaited after every store replacement (the alerts artifact hook).
+        self._on_update = on_update
         self._client: Optional[httpx.AsyncClient] = None
         self._task: Optional[asyncio.Task] = None
         self._geocode_providers = build_default_providers()
@@ -814,6 +824,36 @@ class WMOAlertsFetcher:
             logger.warning("NWS alert fetch failed", exc_info=True)
             return []
 
+    async def _publish(
+        self,
+        fresh: list[AlertEntry],
+        *,
+        fetch_success: bool,
+        already_stored: Optional[list[AlertEntry]] = None,
+    ) -> None:
+        """Simplify the freshly fetched alerts, then replace the store.
+
+        The simplification runs off the event loop.  ``already_stored``
+        entries come from the store and are passed through untouched.
+        """
+        if self._simplify_meters > 0 and fresh:
+            before, after = await asyncio.to_thread(
+                simplify_alert_polygons, fresh, self._simplify_meters
+            )
+            logger.debug(
+                "Alert polygons simplified to %.0f m: %d -> %d vertices",
+                self._simplify_meters, before, after,
+            )
+        self._store.replace_all(
+            (already_stored or []) + fresh, fetch_success=fetch_success
+        )
+        if self._on_update is not None:
+            try:
+                await self._on_update()
+            except Exception:
+                # The store is already replaced; the hook must not fail the cycle.
+                logger.exception("Alerts update hook failed")
+
     async def _fetch_once(self) -> None:
         """Full ingest pipeline."""
         client = await self._get_client()
@@ -831,7 +871,8 @@ class WMOAlertsFetcher:
             # outage stays visible in /health.
             nws_alerts = await self._await_nws(nws_task)
             kept = [a for a in self._store.alerts if a.source_id != "nws-api"]
-            self._store.replace_all(kept + nws_alerts, fetch_success=False)
+            # ``kept`` was simplified when it was first stored.
+            await self._publish(nws_alerts, fetch_success=False, already_stored=kept)
             return
         sources_data = resp.json()
         sources = sources_data.get("sources", [])
@@ -842,7 +883,8 @@ class WMOAlertsFetcher:
             logger.warning("Failed to fetch wmo_all.json")
             nws_alerts = await self._await_nws(nws_task)
             kept = [a for a in self._store.alerts if a.source_id != "nws-api"]
-            self._store.replace_all(kept + nws_alerts, fetch_success=False)
+            # ``kept`` was simplified when it was first stored.
+            await self._publish(nws_alerts, fetch_success=False, already_stored=kept)
             return
         wmo_all_data = resp.json()
         wmo_all_items = wmo_all_data.get("items", [])
@@ -989,7 +1031,7 @@ class WMOAlertsFetcher:
             )
         # Degraded store flag only when feeds were attempted and every feed
         # URL failed -- an empty feed from a healthy agency is not a failure.
-        self._store.replace_all(
+        await self._publish(
             all_alerts, fetch_success=(feeds_ok > 0) or not source_ids
         )
         logger.info(

@@ -14,7 +14,10 @@ the single-request WMS tile under typical server caps.
 
 ## Cadence & latency
 
-- Native cadence: **~6 min**.
+- GeoMet advertises a **6-minute** UTC grid and disables nearest-time lookup.
+- For a timestamped request, use the last grid time at or before the frame slot.
+  Keep that time fixed while MRMS downloads. The five-minute frame grid differs
+  from the MSC grid, so adjacent frames can share one MSC scan.
 - WMS `TIME` dimension exposes a rolling **~3-hour history**.
 - The most recent 1–2 slots are often unpublished; the source walks
   back up to `_MAX_TIME_RETRIES` 6-min steps on XML
@@ -41,19 +44,16 @@ the single-request WMS tile under typical server caps.
 
 ## Cross-source role
 
-Beyond serving CACOMP as a standalone source, MSC Canada is also used:
+The `ca_source` setting controls CACOMP independently of the US fallback policy.
 
-1. As a **fallback** for the US-group MRMS regions in `mrms_fallback`
-   mode (when MRMS misses, IEM is tried first, then MSC for CACOMP).
-2. As a **blend partner** for CACOMP in `mrms_fallback` mode: MRMS data
-   takes priority within its CONUS+border extent (~20–55°N), MSC fills
-   gaps north of 55°N and outside the MRMS lon range.
+- `msc` uses only MSC.
+- `mrms` uses only the overlap of the MRMS grid and CACOMP.
+- `mrms_with_msc_blend` uses nonzero MRMS data inside its coverage.
+  MSC supplies the remaining pixels and covers CACOMP alone if MRMS fails.
+  If MSC fails, pixels outside MRMS coverage retain the no-data value (zero).
 
-Both of these live in `librewxr/data/fetcher.py` (`_try_fallback`,
-`_blend_cacomp`).  They import `MSCCanadaSource` directly from this
-package — the discovery path is only used to wire the standalone CACOMP
-source.  Phase 4 of the sources refactor may factor the cross-source
-policy into a `_resolve_group_policy` helper.
+See `_try_fallback` and `_blend_cacomp` in `librewxr/data/fetcher.py`.
+The composite slot does not identify the exact time of the MSC scan after retries.
 
 ## License & attribution
 

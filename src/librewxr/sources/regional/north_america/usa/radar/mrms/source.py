@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Joshua Kimsey
+# Striped remapping and crop/padding optimizations adapted from Adam Russell (docs/p16.md).
 """NOAA MRMS MergedReflectivityQCComposite source.
 
 Fetches the quality-controlled composite reflectivity product from the
@@ -43,7 +44,7 @@ from librewxr.data.retry import retry_get
 # Phase 3/4 of the refactor relocates it.
 from librewxr.sources._helpers import _dbz_float_to_uint8
 
-from .products import MRMS_PRODUCTS
+from .products import MRMS_EXTENTS, MRMS_PRODUCTS
 
 logger = logging.getLogger(__name__)
 
@@ -70,22 +71,20 @@ _DECODED_LOCK_MAX = 16
 # ---------------------------------------------------------------------------
 # cv2.remap index-grid cache (Work item 1)
 #
-# The resample used to materialize ~12 full target-shaped float32 arrays per
-# frame (dr/dc, four weight products, four corner gathers, resampled,
-# nodata_mask, nodata_interp) — for USCOMP (12200x5400) that is a ~2.5 GB
-# transient.  cv2.remap does the same bilinear gather in C with small
-# per-row buffers; its map_x/map_y index grids are deterministic per
-# (cropped source grid shape, region name), so they are built once and
-# cached instead of per frame (~2 x 263 MB for USCOMP).  The pad depths that
-# reproduce the legacy clipped-index corner handling are stored alongside.
+# cv2.remap performs bilinear sampling in C. Its coordinates are separable,
+# so cache only the float32 X/Y axes, then materialize maps for a small strip
+# at a time. This avoids retaining two full destination-sized grids (~503 MiB
+# for USCOMP) without changing coordinate rounding or interpolation.
+# Continuation-pad depths are cached alongside the axes.
 # ---------------------------------------------------------------------------
 _MAP_CACHE_MAX = 8
+_STRIP_ROWS = 256
 
 
 class _ResampleMaps(NamedTuple):
-    """Cached cv2.remap index grids for one (source grid, region) pair.
+    """Cached cv2.remap coordinate axes for one (source grid, region) pair.
 
-    map_x/map_y are float32 (height, width) grids holding the target-pixel
+    map_x/map_y are 1D float32 X/Y axes holding the target-pixel
     coordinates in the *continuation-padded* source array (see
     ``_pad_continuation``); the pad depths are stored alongside so the
     per-frame padding is built identically every frame.
@@ -99,10 +98,10 @@ class _ResampleMaps(NamedTuple):
     pad_right: int
 
 
-# keyed by ((cropped_src_rows, cropped_src_cols), region.name).  Shared across
-# all MRMSSource instances (all products) and guarded by a lock because the
-# resample can run concurrently in worker threads (asyncio.to_thread).
-_MAP_CACHE: OrderedDict[tuple[tuple[int, int], str], _ResampleMaps] = OrderedDict()
+# The Canadian overlap can change even when the input shape stays the same.
+# Each uniform axis needs its source length, target length and endpoints.
+_AxisKey = tuple[int, int, float, float]
+_MAP_CACHE: OrderedDict[tuple[str, _AxisKey, _AxisKey], _ResampleMaps] = OrderedDict()
 _MAP_CACHE_LOCK = threading.Lock()
 
 
@@ -608,7 +607,7 @@ def _build_resample_maps(
     src_rows: int,
     src_cols: int,
 ) -> _ResampleMaps:
-    """Build cached cv2.remap index grids for one (source grid, region) pair.
+    """Build cached cv2.remap axes for one (source grid, region) pair.
 
     rows_f / cols_f are the float row/col indices of every target pixel in
     the cropped source grid (deterministic per pair — the source MRMS grid is
@@ -632,13 +631,8 @@ def _build_resample_maps(
     pad_left = max(0, -int(np.floor(np.min(cols_f))))
     pad_right = max(1, int(np.floor(np.max(cols_f))) - (src_cols - 1) + 1)
 
-    shape = (len(rows_f), len(cols_f))
-    map_x = np.broadcast_to(
-        (cols_f + pad_left).astype(np.float32)[None, :], shape
-    ).astype(np.float32)
-    map_y = np.broadcast_to(
-        (rows_f + pad_top).astype(np.float32)[:, None], shape
-    ).astype(np.float32)
+    map_x = (cols_f + pad_left).astype(np.float32)
+    map_y = (rows_f + pad_top).astype(np.float32)
 
     return _ResampleMaps(
         map_x, map_y, pad_top, pad_bottom, pad_left, pad_right
@@ -652,8 +646,12 @@ def _get_resample_maps(
     src_cols: int,
     region: RegionDef,
 ) -> _ResampleMaps:
-    """Return (building if needed) the cached index grids for this pair."""
-    key = ((src_rows, src_cols), region.name)
+    """Return (building if needed) the cached coordinate axes for this pair."""
+    key = (
+        region.name,
+        (src_rows, len(rows_f), float(rows_f[0]), float(rows_f[-1])),
+        (src_cols, len(cols_f), float(cols_f[0]), float(cols_f[-1])),
+    )
     with _MAP_CACHE_LOCK:
         entry = _MAP_CACHE.get(key)
         if entry is not None:
@@ -683,21 +681,27 @@ def _pad_continuation(
     Rows are padded first so corner cells (overshoot in both axes)
     interpolate the same four real corner cells the legacy code gathered.
     """
+    if not (pad_top or pad_bottom or pad_left or pad_right):
+        return arr
+    h, w = arr.shape
+    # Match the original dtype promotion for extrapolated borders. Fill the
+    # final allocation directly instead of copying each intermediate grid.
+    dtype = np.result_type(arr.dtype, np.float32) if pad_top or pad_left else arr.dtype
+    result = np.empty((h + pad_top + pad_bottom, w + pad_left + pad_right), dtype=dtype)
+    middle = result[:, pad_left:pad_left + w]
+    middle[pad_top:pad_top + h] = arr
     if pad_top > 0:
-        # k runs pad_top..1 (topmost row is the deepest continuation).  With
-        # map_y = rows_f + pad_top in (0, 1] the remap then samples the
-        # k=pad_top..pad_top-1 rows — exactly the unclamped weight pair the
-        # legacy (1 - dr) * edge0 + dr * edge1 produces for dr = -rows_f.
         k = (pad_top - np.arange(pad_top, dtype=np.float32))[:, None]
-        arr = np.concatenate([(1 + k) * arr[0:1, :] - k * arr[1:2, :], arr], axis=0)
+        middle[:pad_top] = (1 + k) * arr[0:1, :] - k * arr[1:2, :]
     if pad_bottom > 0:
-        arr = np.concatenate([arr, np.repeat(arr[-1:, :], pad_bottom, axis=0)], axis=0)
+        middle[pad_top + h:] = arr[-1:, :]
     if pad_left > 0:
+        # Row padding is complete, preserving the original corner arithmetic.
         k = (pad_left - np.arange(pad_left, dtype=np.float32))[None, :]
-        arr = np.concatenate([(1 + k) * arr[:, 0:1] - k * arr[:, 1:2], arr], axis=1)
+        result[:, :pad_left] = (1 + k) * middle[:, 0:1] - k * middle[:, 1:2]
     if pad_right > 0:
-        arr = np.concatenate([arr, np.repeat(arr[:, -1:], pad_right, axis=1)], axis=1)
-    return arr
+        result[:, pad_left + w:] = middle[:, -1:]
+    return result
 
 
 def _resample_mrms_to_region(
@@ -714,7 +718,7 @@ def _resample_mrms_to_region(
     4. Build target lat/lon axes from region bounds and pixel_size.
     5. Resample via cv2.remap bilinear interpolation (upscale for
        USCOMP/HICOMP, 1:1 for AKCOMP/PRCOMP, mild downsample for GUCOMP).
-       The map_x/map_y index grids are cached per (source grid, region), and
+       The map_x/map_y axes are cached per (source grid, region), and
        the source is continuation-padded so the legacy clipped-index corner
        behaviour (linear continuation north/west, constant edge south/east)
        is reproduced exactly.  The no-data mask is resampled the same way so
@@ -724,7 +728,7 @@ def _resample_mrms_to_region(
        encoder.
     """
     var_name = list(ds.data_vars)[0]
-    data = ds[var_name].values.astype(np.float32)
+    data = ds[var_name].values
 
     lats = ds.latitude.values  # north-to-south (54.99 → 20.01)
     lons = ds.longitude.values  # west-to-east, may be 0-360 or -180-180
@@ -732,6 +736,14 @@ def _resample_mrms_to_region(
     # Normalize longitude to -180..180 if needed
     if lons.max() > 180:
         lons = np.where(lons > 180, lons - 360, lons).astype(lons.dtype)
+
+    # CACOMP uses CONUS. Never extrapolate it into the Canadian Arctic,
+    # even when MSC is missing or disabled. Use the original GRIB bounds
+    # here, before the interpolation crop removes edge samples.
+    if region.name == "CACOMP":
+        south, north, west, east = MRMS_EXTENTS["CACOMP"]
+        south, north = max(south, lats[-1]), min(north, lats[0])
+        west, east = max(west, lons[0]), min(east, lons[-1])
 
     # Slice to region bbox with extra-cell padding (bilinear needs a
     # neighbour on either side of the target span)
@@ -750,14 +762,22 @@ def _resample_mrms_to_region(
     lats = lats[north_idx:south_idx]
     lons = lons[west_idx:east_idx]
 
+    if region.name == "CACOMP" and (len(lats) < 2 or len(lons) < 2):
+        return np.zeros((region.height, region.width), dtype=np.uint8)
+
     # Track MRMS no-data (-999) explicitly: substitute 0 dBZ for the
     # bilinear math (so adjacent valid pixels don't get pulled toward
     # -999 at coverage edges), and carry a parallel validity mask that
     # also gets bilinearly interpolated.  After interpolation, any
     # target pixel whose source neighbours were mostly no-data is
     # restored to the no-data sentinel (-33 → 0 in the encoder).
-    nodata_mask = (data < -900).astype(np.float32)
-    data = np.where(data < -900, 0.0, data).astype(np.float32)
+    # Copy only the crop, then replace no-data in this private float32 buffer.
+    # Cast before testing the sentinel to preserve the original rounding.
+    data = data.astype(np.float32)
+    missing = data < -900
+    nodata_mask = missing.astype(np.float32)
+    data[missing] = 0.0
+    del missing
 
     # Build target grid axes.
     # Target lats go north-to-south (descending) so that row 0 of the
@@ -771,6 +791,19 @@ def _resample_mrms_to_region(
     south_center = region.south + target_ps_y / 2
     target_lats = np.linspace(north_center, south_center, region.height)
     target_lons = np.arange(region.west, region.east, target_ps)
+
+    if region.name == "CACOMP":
+        # Restrict the axes before building maps. Keep the original
+        # coordinates inside the overlap and encode no data elsewhere.
+        rows = slice(
+            np.searchsorted(-target_lats, -north),
+            np.searchsorted(-target_lats, -south, side="right"),
+        )
+        cols = slice(
+            np.searchsorted(target_lons, west),
+            np.searchsorted(target_lons, east, side="right"),
+        )
+        target_lats, target_lons = target_lats[rows], target_lons[cols]
 
     if len(target_lats) == 0 or len(target_lons) == 0:
         logger.warning("MRMS resample: empty target grid for %s", region.name)
@@ -793,18 +826,46 @@ def _resample_mrms_to_region(
     padded = _pad_continuation(
         data, maps.pad_top, maps.pad_bottom, maps.pad_left, maps.pad_right,
     )
+    del data
     padded_mask = _pad_continuation(
         nodata_mask,
         maps.pad_top, maps.pad_bottom, maps.pad_left, maps.pad_right,
     )
+    del nodata_mask
 
-    # cv2.remap bilinear interpolation on the float32 source.  The maps
-    # carry coordinates in the padded array, so every sample lands
-    # in-bounds and the border mode is never involved.
-    resampled = cv2.remap(padded, maps.map_x, maps.map_y, cv2.INTER_LINEAR)
-    nodata_interp = cv2.remap(
-        padded_mask, maps.map_x, maps.map_y, cv2.INTER_LINEAR
-    )
-    resampled = np.where(nodata_interp > 0.5, -33.0, resampled)
+    encoded = _remap_and_encode_striped(padded, padded_mask, maps)
+    if region.name == "CACOMP":
+        result = np.zeros((region.height, region.width), dtype=np.uint8)
+        result[rows, cols] = encoded
+        return result
+    return encoded
 
-    return _dbz_float_to_uint8(resampled)
+
+def _remap_and_encode_striped(
+    data: np.ndarray, nodata_mask: np.ndarray, maps: _ResampleMaps,
+) -> np.ndarray:
+    """Remap data and its mask, then encode each strip into the final uint8 grid.
+
+    Reuse each strip's float32 coordinate maps for both interpolations. Float
+    results stay bounded to 256 rows, preserving interpolation precision and
+    the majority-no-data threshold without full-sized float output buffers.
+    Cached axes and source arrays stay unchanged for other processing threads.
+    """
+    height, width = len(maps.map_y), len(maps.map_x)
+    out = np.empty((height, width), dtype=np.uint8)
+    # Keep writable buffers local to this call. X repeats across all strips.
+    shape = (min(height, _STRIP_ROWS), width)
+    map_x = np.broadcast_to(maps.map_x, shape).copy()
+    map_y = np.empty_like(map_x)
+    values = np.empty_like(map_x)
+    mask = np.empty_like(map_x)
+    for start in range(0, height, _STRIP_ROWS):
+        rows = maps.map_y[start:start + _STRIP_ROWS]
+        n = len(rows)
+        x, y = map_x[:n], map_y[:n]
+        y[:] = rows[:, None]
+        cv2.remap(data, x, y, cv2.INTER_LINEAR, dst=values[:n])
+        cv2.remap(nodata_mask, x, y, cv2.INTER_LINEAR, dst=mask[:n])
+        values[:n][mask[:n] > 0.5] = -33.0
+        out[start:start + n] = _dbz_float_to_uint8(values[:n])
+    return out

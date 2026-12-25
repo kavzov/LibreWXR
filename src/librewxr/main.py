@@ -35,6 +35,7 @@ from librewxr.data.master_state import (
     _apply_render_state,
     _load_and_apply_state,
     load_state,
+    render_skip_stores,
     state_mtime,
 )
 from librewxr.data.nowcast import NowcastStore
@@ -532,7 +533,13 @@ async def _render_only_lifespan(app: FastAPI):
         if settings.lightning_enabled
         else None
     )
-    alerts_store = AlertsStore() if settings.alerts_enabled else None
+    # LIBREWXR_ALERTS_WORKER_ENABLED=false: the alerts reader serves
+    # /v2/alerts, and this worker neither parses nor holds the polygons.
+    alerts_store = (
+        AlertsStore()
+        if settings.alerts_enabled and settings.alerts_worker_enabled
+        else None
+    )
 
     # Per-timestamp global precip mask, built by the pipeline and
     # snapshotted into state.json.  Re-mmaps the mask files read-only;
@@ -549,7 +556,7 @@ async def _render_only_lifespan(app: FastAPI):
         "precip_mask": precip_mask_store,
     }
 
-    payload = load_state(cache_dir)
+    payload = load_state(cache_dir, skip_stores=render_skip_stores(stores))
     if payload is None:
         raise RuntimeError(
             f"state.json disappeared between mtime check and load — "

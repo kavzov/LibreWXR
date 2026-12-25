@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+import shapely
 from shapely.errors import GEOSException
 from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.validation import make_valid
@@ -84,6 +85,68 @@ def ensure_valid_polygon(geom: Optional[Polygon]) -> Optional[Polygon]:
         return fixed
     except GEOSException:
         return None
+
+
+# Tolerance is given in metres and applied in degrees.  One degree of latitude
+# is ~111.32 km everywhere; a degree of longitude is shorter away from the
+# equator, so east-west the real shift stays below the configured distance.
+_METERS_PER_DEGREE = 111_320.0
+# A simplified footprint may differ from the original by at most this share
+# of its area; small or thin polygons that would change more keep every vertex.
+_SIMPLIFY_MAX_AREA_CHANGE = 0.01
+
+
+def simplify_polygon(geom: Optional[Polygon], tolerance_m: float) -> Optional[Polygon]:
+    """Return ``geom`` with fewer vertices, or ``geom`` itself when unsafe.
+
+    Topology-preserving simplification: parts and holes are never dropped,
+    and the boundary moves by at most ``tolerance_m`` except on rings that are
+    themselves about that small (islets), where a removed vertex can end up
+    to roughly twice as far.  The original object is returned unchanged when the
+    tolerance is not positive, GEOS fails, the result is not a valid
+    Polygon/MultiPolygon, the area changes by more than
+    ``_SIMPLIFY_MAX_AREA_CHANGE``, or nothing was saved.  Never raises.
+    """
+    if geom is None or tolerance_m <= 0:
+        return geom
+    try:
+        simplified = ensure_valid_polygon(
+            _as_polygonal(
+                geom.simplify(tolerance_m / _METERS_PER_DEGREE, preserve_topology=True)
+            )
+        )
+        if simplified is None:
+            return geom
+        area = geom.area
+        if abs(simplified.area - area) > _SIMPLIFY_MAX_AREA_CHANGE * area:
+            return geom
+        if shapely.get_num_coordinates(simplified) >= shapely.get_num_coordinates(geom):
+            return geom
+        return simplified
+    except GEOSException:
+        return geom
+
+
+def simplify_alert_polygons(
+    alerts: list["AlertEntry"], tolerance_m: float
+) -> tuple[int, int]:
+    """Simplify the polygons of ``alerts`` in place.
+
+    Alert zones (NWS marine and coastal zones above all) carry far more
+    vertices than any consumer needs, and every render worker rebuilds every
+    polygon on each snapshot.  Returns ``(vertices_before, vertices_after)``
+    over the alerts that have geometry.  Safe to run in a worker thread: GEOS
+    releases the GIL, and the entries are not yet visible to the store.
+    """
+    before = after = 0
+    for alert in alerts:
+        if alert.polygon is None:
+            continue
+        before += int(shapely.get_num_coordinates(alert.polygon))
+        if tolerance_m > 0:
+            alert.polygon = simplify_polygon(alert.polygon, tolerance_m)
+        after += int(shapely.get_num_coordinates(alert.polygon))
+    return before, after
 
 
 class AlertsStore:
