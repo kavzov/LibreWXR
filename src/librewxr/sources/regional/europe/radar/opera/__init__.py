@@ -42,7 +42,10 @@ def radar_provider(settings) -> RadarSourceContribution | None:
     enabled it, so eager instantiation here is cheap (HTTP client opens
     lazily on first fetch).
     """
-    instance = OperaSource(settings.opera_base_url)
+    instance = OperaSource(
+        settings.opera_base_url,
+        periodic_rebuild=settings.opera_periodic_rebuild,
+    )
     return RadarSourceContribution(
         regions=list(REGIONS),
         instance=instance,

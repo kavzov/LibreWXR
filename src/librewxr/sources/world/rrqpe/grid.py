@@ -66,6 +66,7 @@ from librewxr.config import settings
 from librewxr.data.memmap_guard import atomic_memmap_write
 from librewxr.data.retry import retry_sync
 from librewxr.sources._helpers import HDF5_LOCK
+from librewxr.sources._rain_rates import ZR_A_RAIN, ZR_B_RAIN
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +78,6 @@ NATIVE_PIXEL = 0.02
 NORTH_EDGE = 70.0
 SOUTH_EDGE = -60.0
 WEST_EDGE = -180.0
-
-# Z-R relationship (Marshall-Palmer, stratiform rain).
-ZR_A_RAIN = 200.0
-ZR_B_RAIN = 1.6
 
 # S3 layout: one hour directory per hour, GLB-5 files only (the bucket
 # carries other blend variants in the same prefix — GLB-2/GLB-4 — so the
