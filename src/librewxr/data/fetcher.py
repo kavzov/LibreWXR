@@ -96,12 +96,20 @@ class RadarFetcher:
     # visibility latency from ~30 s to ~5 s.
     _CYCLE_COMPLETE_DEBOUNCE_S = 5.0
 
+    # Slots restored from disk may hold provisional copies (see
+    # ``RadarObservation.provisional``); the first cycle asks for them again.
+    _revisions_restored = False
+
     def _region_def(self, name: str) -> RegionDef | None:
         """The enabled region of that name, else the registry's."""
         for region in self._enabled_regions:
             if region.name == name:
                 return region
         return REGIONS.get(name)
+
+    def _revision_window(self, name: str) -> int:
+        """Seconds back in which the region's source may revise its slots."""
+        return getattr(self._sources.get(name), "revision_window_seconds", 0)
 
     def _refetch_cutoff(self, name: str, newest: int, interval: int) -> int:
         """Oldest slot whose stale copy of ``name`` is still re-fetched.
@@ -748,12 +756,17 @@ class RadarFetcher:
                 frame = await self._store.get_frame(ts)
                 pending = {
                     name for name in frame.regions
-                    if ts >= cutoffs[name] and _awaits_own_product(
-                        self._region_def(name), ts, frame.observation_time(name),
+                    if ts >= cutoffs[name] and (
+                        _awaits_own_product(
+                            self._region_def(name), ts, frame.observation_time(name),
+                        )
+                        or not self._revisions_restored
+                        and ts > newest - self._revision_window(name)
                     )
                 }
                 if pending:
                     self._carried_regions.setdefault(ts, set()).update(pending)
+            self._revisions_restored = True
             for carried_ts in list(self._carried_regions):
                 names = self._carried_regions[carried_ts]
                 if carried_ts in existing_frames:
@@ -887,6 +900,7 @@ class RadarFetcher:
         observation_times: dict[int, dict[str, int | None]] = {
             ts: {} for ts in frames_by_ts
         }
+        provisional: set[tuple[int, str]] = set()
 
         # Per-result post-processing (fallback, CACOMP blend, despeckle)
         # touches only its own result, so all finalization coroutines fan
@@ -908,6 +922,8 @@ class RadarFetcher:
             observed_at = ts
             if isinstance(result, RadarObservation):
                 observed_at = result.observed_at
+                if result.provisional:
+                    provisional.add((ts, region.name))
                 result = result.data
             observation_times[ts][region.name] = observed_at
             finalize_coros.append(
@@ -924,7 +940,9 @@ class RadarFetcher:
 
             frames_by_ts[ts][region.name] = result
 
-            if _awaits_own_product(region, ts, observation_times[ts][region.name]):
+            if (ts, region.name) in provisional or _awaits_own_product(
+                region, ts, observation_times[ts][region.name],
+            ):
                 self._carried_regions.setdefault(ts, set()).add(region.name)
                 continue
             # Real data landed — retire any carry-forward provenance so

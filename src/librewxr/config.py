@@ -245,6 +245,10 @@ class Settings(BaseSettings):
     # this range snow pixels go to the satellite estimate or the model
     # (OPERA's own echoes there stay).  0 keeps the full 200 km in snow.
     opera_snow_range_km: float = 150.0
+    # Rebuild OPERA frames around radars that scan every 15 minutes: they
+    # are missing from every third composite and their rain blinks.  The
+    # stations are found from the composites' node lists.
+    opera_periodic_rebuild: bool = False
     # El Salvador MARN/SNET 120 km radar via anonymous Google Cloud Storage
     # bucket ``radar-images-sv``.  5-min cadence, PNG with HSV-style hue
     # gradient.  Region group: CENTRAL_AMERICA.

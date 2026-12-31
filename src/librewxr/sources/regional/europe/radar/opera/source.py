@@ -16,8 +16,10 @@ attribution block.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -29,6 +31,10 @@ from librewxr.data.regions import RegionDef
 from librewxr.data.retry import retry_get
 from librewxr.sources._base import RadarObservation
 from librewxr.sources._helpers import HDF5_LOCK, _dbz_float_to_uint8
+
+from .periodic import Composite, PeriodicStations
+from .regions import OPERA
+from .stations import STATIONS_BY_CODE
 
 logger = logging.getLogger(__name__)
 
@@ -45,14 +51,33 @@ class OperaSource:
     # 3 older 5-minute slots if the target timestamp 404s.
     _MAX_FALLBACK_STEPS = 3
     _BACKUP_ROOT = "https://object-store.os-api.cci1.ecmwf.int/openradar-24h-backup"
+    # Composites read only to rebuild another slot: how long a fetch waits
+    # for them, and how soon an absent one is asked for again.
+    _HISTORY_TIMEOUT_SECONDS = 60.0
+    _HISTORY_CONCURRENCY = 4
+    _MISSING_RETRY_SECONDS = 120.0
 
     def __init__(
         self, base_url: str = "https://s3.waw3-1.cloudferro.com", *,
         backup_root: str | None = _BACKUP_ROOT,
+        periodic_rebuild: bool = False,
     ):
         self._base_url = base_url.rstrip("/")
         self._backup_root = backup_root.rstrip("/") if backup_root else None
         self._client: httpx.AsyncClient | None = None
+        self._periodic = (
+            PeriodicStations(OPERA, STATIONS_BY_CODE) if periodic_rebuild else None
+        )
+        self._newest = 0
+        self._loads: dict[int, asyncio.Task[Composite | None]] = {}
+        self._missing_until: dict[int, float] = {}
+        self._decode_lock = asyncio.Lock()
+        self._history_slots = asyncio.Semaphore(self._HISTORY_CONCURRENCY)
+
+    @property
+    def revision_window_seconds(self) -> int:
+        """Age of the oldest stored slot that a restart may have left provisional."""
+        return 1800 if self._periodic is not None else 0
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -92,34 +117,124 @@ class OperaSource:
         At most eight GETs (plus retry_get's bounded transport retries).
         A missing, broken or unreachable primary must not hide the backup.
         """
+        target = ts // 300 * 300
+        if self._periodic is not None:
+            self._newest = max(self._newest, target)
+        for step in range(self._MAX_FALLBACK_STEPS + 1):
+            candidate = target - step * 300
+            if self._periodic is not None:
+                composite = await self._load(candidate)
+                if composite is not None:
+                    return await self._rebuilt(candidate, composite)
+                continue
+            product = await self._download(candidate)
+            if product is not None:
+                return RadarObservation(product[0], candidate)
+        logger.warning("OPERA fetch failed on all endpoints for ts=%d", target)
+        return None
+
+    async def _download(
+        self, slot: int,
+    ) -> tuple[np.ndarray, frozenset[str] | None] | None:
+        """Pixels and stations of one product, from the first endpoint that has it."""
         client = await self._get_client()
         roots = [self._base_url + self._S3_PATH]
         if self._backup_root and self._backup_root not in roots:
             roots.append(self._backup_root)
-        target = ts // 300 * 300
-        for step in range(self._MAX_FALLBACK_STEPS + 1):
-            candidate = target - step * 300
-            for root in roots:
-                url = self._url_for_timestamp(candidate, root)
-                resp = await retry_get(client, url, log_name="OPERA")
-                if resp is None or resp.status_code != 200:
+        for root in roots:
+            url = self._url_for_timestamp(slot, root)
+            resp = await retry_get(client, url, log_name="OPERA")
+            if resp is None or resp.status_code != 200:
+                continue
+            try:
+                # Reject a misdated/misrouted object, including an old
+                # product served under a current key. Do not relabel it.
+                if _observation_time(resp.content) != slot:
+                    logger.warning("OPERA source time differs from key: %s", url)
                     continue
-                try:
-                    observed_at = _observation_time(resp.content)
-                    # Reject a misdated/misrouted object, including an old
-                    # product served under a current key. Do not relabel it.
-                    if observed_at != candidate:
-                        logger.warning("OPERA source time differs from key: %s", url)
-                        continue
-                    pixels = _parse_opera_hdf5(resp.content)
-                    if pixels is not None:
-                        return RadarObservation(pixels, observed_at)
-                except (KeyError, ValueError, OSError):
-                    logger.warning("Invalid OPERA observation metadata: %s", url)
-        logger.warning("OPERA fetch failed on all endpoints for ts=%d", target)
+                if self._periodic is None:
+                    pixels, nodes = _parse_opera_hdf5(resp.content), None
+                else:
+                    # One at a time: a decode takes a few hundred MB.
+                    async with self._decode_lock:
+                        pixels, nodes = await asyncio.to_thread(
+                            _parse_with_nodes, resp.content,
+                        )
+                if pixels is not None:
+                    return pixels, nodes
+            except (KeyError, ValueError, OSError):
+                logger.warning("Invalid OPERA observation metadata: %s", url)
         return None
 
+    # ── stations with a 15-minute scan (see ``periodic``) ────────────
+
+    async def _load(self, slot: int) -> Composite | None:
+        """The slot's composite, from memory or a download that callers share.
+
+        The download outlives a cancelled caller, so a missed fetch
+        deadline does not throw the bytes away.
+        """
+        composite = self._periodic.get(slot)
+        if composite is not None:
+            return composite
+        task = self._loads.get(slot)
+        if task is None:
+            task = asyncio.create_task(self._load_composite(slot))
+            self._loads[slot] = task
+            task.add_done_callback(lambda _: self._loads.pop(slot, None))
+        return await asyncio.shield(task)
+
+    async def _load_composite(self, slot: int) -> Composite | None:
+        product = await self._download(slot)
+        if product is None:
+            self._missing_until[slot] = time.monotonic() + self._MISSING_RETRY_SECONDS
+            return None
+        self._missing_until.pop(slot, None)
+        composite = await asyncio.to_thread(Composite.pack, *product)
+        self._periodic.add(slot, composite)
+        return composite
+
+    async def _load_history(self, slot: int) -> bool:
+        """Load the composites a rebuild reads; False if some are still coming."""
+        now = time.monotonic()
+        self._missing_until = {
+            s: until for s, until in self._missing_until.items() if until > now
+        }
+        wanted = [
+            s for s in self._periodic.needed(slot, self._newest)
+            if s not in self._periodic and s not in self._missing_until
+        ]
+        if not wanted:
+            return True
+
+        async def load(s: int) -> None:
+            async with self._history_slots:
+                await self._load(s)
+
+        tasks = [asyncio.create_task(load(s)) for s in wanted]
+        try:
+            _, pending = await asyncio.wait(
+                tasks, timeout=self._HISTORY_TIMEOUT_SECONDS,
+            )
+        finally:
+            for task in tasks:
+                task.cancel()
+        for task in tasks:
+            if task not in pending and not task.cancelled() and task.exception():
+                logger.warning("OPERA history load failed: %r", task.exception())
+        return not pending
+
+    async def _rebuilt(self, slot: int, composite: Composite) -> RadarObservation:
+        complete = await self._load_history(slot)
+        # A long backfill may have pushed the slot out while its history loaded.
+        self._periodic.add(slot, composite)
+        pixels, provisional = await asyncio.to_thread(self._periodic.rebuild, slot)
+        return RadarObservation(pixels, slot, provisional or not complete)
+
     async def close(self) -> None:
+        for task in list(self._loads.values()):
+            task.cancel()
+        await asyncio.gather(*self._loads.values(), return_exceptions=True)
         if self._client and not self._client.is_closed:
             await self._client.aclose()
 
@@ -168,4 +283,19 @@ def _parse_opera_hdf5(data: bytes) -> np.ndarray | None:
         return _dbz_float_to_uint8(dbz)
     except Exception:
         logger.exception("Failed to parse OPERA HDF5")
+        return None
+
+
+def _parse_with_nodes(data: bytes) -> tuple[np.ndarray | None, frozenset[str] | None]:
+    return _parse_opera_hdf5(data), _parse_nodes(data)
+
+
+def _parse_nodes(data: bytes) -> frozenset[str] | None:
+    """Station codes of a composite (ODIM ``how.nodes``), or None without them."""
+    try:
+        with HDF5_LOCK, h5py.File(io.BytesIO(data), "r") as f:
+            nodes = f["how"].attrs["nodes"]
+        text = nodes.decode("ascii") if isinstance(nodes, bytes) else str(nodes)
+        return frozenset(re.findall(r"\b[a-z]{5}\b", text)) or None
+    except (KeyError, ValueError, OSError):
         return None

@@ -303,6 +303,15 @@ OPERA radar range (km) where the model expects snow. Far from a radar the lowest
 | **Default** | `150` |
 | **Type** | float (km) |
 
+### `LIBREWXR_OPERA_PERIODIC_REBUILD`
+
+Rebuild OPERA frames around radars that scan every 15 minutes. Such a radar is in two 5-minute composites out of three, so its rain blinks and the measured motion there is noise. With this on, the frames between two of its scans are rebuilt along the motion from one scan to the next, only in the area where that radar is the nearest one. The stations are found from the composites' own node lists; one that returns to a 5-minute scan is left alone. The newest one or two frames are extrapolated first and revised once when the next scan arrives. Details: [opera-periodic-stations.md](opera-periodic-stations.md).
+
+| | |
+|---|---|
+| **Default** | `false` |
+| **Type** | bool |
+
 ### `LIBREWXR_MARN_BASE_URL`
 
 Base URL for the MARN/SNET (El Salvador) radar bucket on Google Cloud Storage. The source reads the `radar-images-sv` bucket anonymously under this host. Only used when `SVCOMP` or the `CENTRAL_AMERICA` group is in `LIBREWXR_ENABLED_REGIONS`.

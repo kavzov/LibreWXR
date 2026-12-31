@@ -49,6 +49,7 @@ import cv2
 import numpy as np
 
 from librewxr.config import settings
+from librewxr.sources._rain_rates import CODE_RATES as _RATES, rates_to_codes
 
 from .grid import SCAN_INTERVAL_SECONDS, ZR_A_RAIN, ZR_B_RAIN
 
@@ -75,36 +76,10 @@ ROW_BLOCK = 400
 _FLOW_CACHE_SIZE = 3
 
 
-def _code_rates() -> np.ndarray:
-    """Rain rate of each uint8 code at the middle of its 0.5 dB bin.
-
-    The encoder truncates ``(dBZ + 32) * 2``; a middle-of-bin rate
-    re-encodes to the same code.  The dBZ offset scales every rate by the
-    same factor, so it cancels out of a blend.
-    """
-    codes = np.arange(256, dtype=np.float64)
-    dbz = (codes + 0.5) / 2.0 - 32.0
-    rates = (10.0 ** (dbz / 10.0) / ZR_A_RAIN) ** (1.0 / ZR_B_RAIN)
-    rates[0] = 0.0
-    return rates.astype(np.float32)
-
-
-_RATES = _code_rates()
-
-
 def _min_code(dbz_offset: float) -> int:
     """Lowest code the encoder writes (its 0.01 mm/h floor)."""
     dbz = 10.0 * math.log10(ZR_A_RAIN * 0.01 ** ZR_B_RAIN) + dbz_offset
     return int(min(max((dbz + 32.0) * 2.0, 0.0), 255.0))
-
-
-def rates_to_codes(rates: np.ndarray, min_code: int) -> np.ndarray:
-    """Encode blended rates back to uint8 codes (truncating, like the encoder)."""
-    with np.errstate(divide="ignore"):
-        dbz = 10.0 * math.log10(ZR_A_RAIN) + 10.0 * ZR_B_RAIN * np.log10(rates)
-    codes = np.clip(np.floor((dbz + 32.0) * 2.0), 0, 255).astype(np.uint8)
-    codes[codes < min_code] = 0
-    return codes
 
 
 def parse_longitude_ranges(spec: str) -> list[tuple[float, float]]:

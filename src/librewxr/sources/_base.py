@@ -31,6 +31,9 @@ class RadarObservation:
 
     data: np.ndarray
     observed_at: int
+    # The source will improve this slot when its next scan arrives; the
+    # fetcher asks for the slot again on later cycles.
+    provisional: bool = False
 
 
 @runtime_checkable

@@ -175,6 +175,9 @@ def test_opera_provider_carries_the_snow_range(setting, expected):
 
     assert settings.opera_snow_range_km == 150.0  # documented default
     contribution = radar_provider(
-        SimpleNamespace(opera_base_url="https://example.invalid", opera_snow_range_km=setting),
+        SimpleNamespace(
+            opera_base_url="https://example.invalid", opera_snow_range_km=setting,
+            opera_periodic_rebuild=False,
+        ),
     )
     assert contribution.snow_range_overrides == expected
